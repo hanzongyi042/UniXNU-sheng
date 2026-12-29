@@ -349,10 +349,34 @@ jobs:
             zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
           fi
 
+      - name: Split artifacts for upload (3 parts < 1 GiB/min each)
+        run: |
+          mkdir -p upload-part1 upload-part2 upload-part3
+          split -b 4600m artifacts/userdata-root.img.zst tmp-split-
+          mv tmp-split-aa upload-part1/
+          mv tmp-split-ab upload-part2/
+          mv tmp-split-ac upload-part3/
+          cp -c artifacts/boot.img artifacts/boot-12gb.img artifacts/data.dbr artifacts/kernel.macho artifacts/package.manifest.json artifacts/payload.img artifacts/userdata-root.json upload-part3/
+          rm -f artifacts/userdata-root.img.zst
+
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-${{ inputs.page_size }}
-          path: artifacts/
+          name: sheng-macos-27-${{ inputs.page_size }}-part1
+          path: upload-part1/
+          compression-level: 0
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos-27-${{ inputs.page_size }}-part2
+          path: upload-part2/
+          compression-level: 0
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos-27-${{ inputs.page_size }}-part3
+          path: upload-part3/
           compression-level: 0
           retention-days: 1
 
