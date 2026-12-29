@@ -159,9 +159,12 @@ jobs:
           ref: ${{ steps.refs.outputs.uefi_ref }}
           path: uefi-sheng
           submodules: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
+      - name: Install Python 3.14 with Homebrew
+        run: |
+          brew install python@3.14
+          PY314="$(brew --prefix python@3.14)/libexec/bin"
+          echo "$PY314" >> "$GITHUB_PATH"
+          "$PY314/python3" --version
 
       - name: Select Xcode
         run: |
