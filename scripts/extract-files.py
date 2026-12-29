@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -47,8 +48,22 @@ def read_source(source, base, name):
     if source is None:
         if not base:
             raise SystemExit('no SOURCE given and proprietary-files.txt has no @fetch')
-        with urllib.request.urlopen(urllib.request.Request(base + name, headers={'User-Agent': 'unixnu-extract-files'}), timeout=60) as reply:
-            return reply.read()
+        urls = [base + name]
+        if base.startswith('https://raw.githubusercontent.com/'):
+            rest = base[len('https://raw.githubusercontent.com/'):]
+            parts = rest.split('/', 3)
+            if len(parts) == 4:
+                urls.append('https://cdn.jsdelivr.net/gh/' + parts[0] + '/' + parts[1] + '@' + parts[2] + '/' + parts[3] + name)
+        last = None
+        for url in urls:
+            for attempt in range(5):
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'unixnu-extract-files'}), timeout=45) as reply:
+                        return reply.read()
+                except Exception as error:
+                    last = error
+                    time.sleep(3)
+        raise last
     if ':' in source and not Path(source).exists():
         host, _, directory = source.partition(':')
         return subprocess.run(['ssh', '-o', 'BatchMode=yes', host, 'cat', f'{directory.rstrip("/")}/{name}'], check=True, capture_output=True).stdout
