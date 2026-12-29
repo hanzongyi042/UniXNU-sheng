@@ -69,6 +69,7 @@ jobs:
         with:
           path: device
           submodules: recursive
+          clean: false
 
       - name: Resolve refs and build target
         id: refs
@@ -150,6 +151,7 @@ jobs:
           ref: ${{ steps.refs.outputs.core_ref }}
           path: UniXNU
           submodules: recursive
+          clean: false
       - name: Check out NativeMetal sources
         uses: actions/checkout@v4
         with:
