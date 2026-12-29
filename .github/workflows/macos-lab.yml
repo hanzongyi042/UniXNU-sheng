@@ -267,6 +267,30 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
             ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
 
+      - name: Install git retry wrapper
+        run: |
+          mkdir -p "$RUNNER_TEMP/gitwrap"
+          cat > "$RUNNER_TEMP/gitwrap/git" <<'GITWRAP'
+          #!/bin/bash
+          /usr/bin/git "$@"
+          rc=$?
+          case " $* " in
+            *" fetch "*|*" clone "*|*" ls-remote "*) ;;
+            *) exit $rc ;;
+          esac
+          n=1
+          while [ $rc -ne 0 ] && [ $n -le 6 ]; do
+            sleep $((n*3))
+            echo "[git-retry] attempt $n failed rc=$rc, retry: git $*" >&2
+            /usr/bin/git "$@"
+            rc=$?
+            n=$((n+1))
+          done
+          exit $rc
+          GITWRAP
+          chmod +x "$RUNNER_TEMP/gitwrap/git"
+          echo "$RUNNER_TEMP/gitwrap" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/gitwrap/git" --version
       - name: Prepare installation
         working-directory: UniXNU
         env:
