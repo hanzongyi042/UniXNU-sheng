@@ -1,5 +1,5 @@
 name: sheng-quiet-start
-run-name: "Sheng · 12 GB · rainbow splash · firmware only"
+run-name: "Sheng · 12 GB · rainbow continuity · A and B firmware"
 on:
   push:
     branches: [ci/sheng-rainbow-12gb]
@@ -113,7 +113,21 @@ jobs:
           pycparser==2.23 --hash=sha256:e5c6e8d3fbad53479cab09ac03729e0a9faf2bee3db8208a550daf5af81a5934
           REQ
           "$P/venv/bin/python" -I -m pip install --no-cache-dir --only-binary=:all: --require-hashes --disable-pip-version-check -r "$P/require.txt"
-      - name: Build 12 GB unmodified reference firmware
+      - name: Prepare both splash stages and check the original firmware logo
+        run: |
+          set -euo pipefail
+          python3 -m py_compile ui/quiet-start/apply_splash.py
+          python3 ui/quiet-start/apply_splash.py "$PWD/UniXNU" "$PWD/uefi-sheng" "$PWD/UniXNU/drivers/DarwinBoot"
+          f=Silicon/Silicium/SiliciumPkg/Include/Resources/BootLogo.bmp
+          test "$(git -C uefi-sheng hash-object "$f")" = 65aac18ec2ba89e9ad6229be78b295a2d431de36
+          node ui/quiet-start/encode_logo.cjs "$RUNNER_TEMP/quiet/BootLogo.bmp"
+          test "$(shasum -a 256 "$RUNNER_TEMP/quiet/BootLogo.bmp" | awk '{print $1}')" = d2b4ba9ef8db467d77bd9621e71c5c5c4ebce3e808b7967080e90137e3636ec8
+          cp "$RUNNER_TEMP/quiet/BootLogo.bmp" "uefi-sheng/$f"
+          git -C UniXNU diff --stat
+          git -C UniXNU/drivers/DarwinBoot diff --stat
+          git -C uefi-sheng diff --stat
+          git -C device diff --exit-code -- board.toml configs
+      - name: Build A with both splash stages and original boot arguments
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
@@ -123,17 +137,13 @@ jobs:
           test "$(stat -f %z "$FD_PATH")" = 3145728
           cp "$FD_PATH" "$RUNNER_TEMP/quiet/reference.fd"
           shasum -a 256 "$RUNNER_TEMP/quiet/reference.fd"
-      - name: Apply splash and verify defaults
+      - name: Add automatic boot display trial to B
         run: |
           set -euo pipefail
-          python3 -m py_compile ui/quiet-start/apply_splash.py
-          python3 ui/quiet-start/apply_splash.py "$PWD/UniXNU" "$PWD/uefi-sheng" "$PWD/UniXNU/drivers/DarwinBoot"
-          git -C UniXNU diff --stat
-          git -C UniXNU/drivers/DarwinBoot diff --stat
-          git -C uefi-sheng diff --stat
-          git -C device diff --exit-code -- board.toml configs
+          cmp "$RUNNER_TEMP/quiet/BootLogo.bmp" uefi-sheng/Silicon/Silicium/SiliciumPkg/Include/Resources/BootLogo.bmp
+          python3 ui/quiet-start/progress_trial.py "$PWD/UniXNU/package/UniXNUPkg/Library/UniXNULib"
           mv uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB "$RUNNER_TEMP/quiet/reference-build"
-      - name: Build six-colour firmware using the same vendor inputs
+      - name: Build B with the XNU progress switch on automatic boot
         run: |
           set -euo pipefail
           python3 UniXNU/unixnu build firmware -D "$PWD/device" --os macos-27 --uefi "$PWD/uefi-sheng" --target DEBUG --skip-preflight
@@ -155,11 +165,11 @@ jobs:
           for data in (old,new):
               if data[40:44]!=b'_FVH' or struct.unpack_from('<Q',data,32)[0]!=len(data) or sum(struct.unpack_from('<36H',data))&65535:
                   raise SystemExit('wrong firmware geometry')
-          meta=dict(format='sheng-ui-v1',sha=os.environ['GITHUB_SHA'],run=os.environ['GITHUB_RUN_ID'],attempt=os.environ['GITHUB_RUN_ATTEMPT'],
+          meta=dict(format='sheng-ui-v2',sha=os.environ['GITHUB_SHA'],run=os.environ['GITHUB_RUN_ID'],attempt=os.environ['GITHUB_RUN_ATTEMPT'],
                     reference=hashlib.sha256(old).hexdigest(),rainbow=hashlib.sha256(new).hexdigest())
           print(json.dumps(meta))
           packet=json.dumps(meta,sort_keys=True).encode()+b'\n'+old+new
-          recipient=PublicKey(bytes.fromhex('3594df779b38ef95197e7a94c5dace04d4a8efbc10a41241e637ed340967d452'))
+          recipient=PublicKey(bytes.fromhex('4cc3b16796a1bb14ae23c95557019839592660c0e99455e867a17b8069d50158'))
           Path('comparison.box').write_bytes(SealedBox(recipient).encrypt(packet))
           PY
           shasum -a 256 comparison.box
