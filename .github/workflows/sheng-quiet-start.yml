@@ -1,0 +1,179 @@
+name: sheng-quiet-start
+run-name: "Sheng · 12 GB · rainbow splash · firmware only"
+on:
+  push:
+    branches: [ci/sheng-rainbow-12gb]
+    paths:
+      - .github/workflows/sheng-quiet-start.yml
+      - quiet-start/**
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  firmware:
+    if: github.repository == 'hanzongyi042/UniXNU-sheng' && github.ref == 'refs/heads/ci/sheng-rainbow-12gb' && !github.event.repository.private
+    runs-on: macos-26
+    timeout-minutes: 80
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      SHENG_RAM_GB: '12'
+      UNIXNU_FIRMWARE_DEFINES: 'SHENG_RAM_GB=12'
+      FD_PATH: uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
+    steps:
+      - name: Checkout reviewed UI sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: ui
+          persist-credentials: false
+          sparse-checkout: quiet-start
+      - name: checkout device
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 31326ea077b855a8d772d6f36365cde2adb8a4d8
+          path: device
+          submodules: recursive
+          persist-credentials: false
+
+      - name: checkout UniXNU
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+      - name: checkout uefi-sheng
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+          persist-credentials: false
+      - name: select Xcode
+        run: |
+          set -euo pipefail
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "runner architecture $(uname -m) is not arm64" >&2
+            exit 1
+          fi
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          [ "$(git -C UniXNU/drivers/DarwinBoot rev-parse HEAD)" = "e27fa7b0708023282b7bc9850e2b913efe96b51c" ]
+          [ "$(git -C ui rev-parse HEAD)" = "$GITHUB_SHA" ]
+          df -h .
+      - name: Prepare firmware toolchain
+        run: |
+          set -euo pipefail
+          brew install dtc llvm lld bison pkgconf mtools ninja cmake
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
+            [ -x "$TOOLCHAIN_DIR/$name" ]
+          done
+          python3 -c 'import tomllib,sys;print(sys.version)'
+          P="$RUNNER_TEMP/quiet"
+          mkdir -p "$P"
+          for py in python3.13 python3.12 python3.14 python3.11 python3; do
+            if command -v "$py" >/dev/null && "$py" -c 'import sys; sys.exit(0 if (3,10)<=sys.version_info[:2]<=(3,14) else 1)'; then
+              "$py" -m venv "$P/venv"
+              break
+            fi
+          done
+          cat > "$P/require.txt" <<'REQ'
+          PyNaCl==1.6.2 --hash=sha256:c949ea47e4206af7c8f604b8278093b674f7c79ed0d4719cc836902bf4517465 --hash=sha256:622d7b07cc5c02c666795792931b50c91f3ce3c2649762efb1ef0d5684c81594
+          cffi==2.0.0 --hash=sha256:f73b96c41e3b2adedc34a7356e64c8eb96e03a3782b535e043a986276ce12a49 --hash=sha256:2de9a304e27f7596cd03d16f1b7c72219bd944e99cc52b84d0145aefb07cbd3c --hash=sha256:8eca2a813c1cb7ad4fb74d368c2ffbbb4789d377ee5bb8df98373c2cc0dee76c --hash=sha256:45d5e886156860dc35862657e1494b9bae8dfa63bf56796f2fb56e1679fc0bca --hash=sha256:c654de545946e0db659b3400168c9ad31b5d29593291482c43e3564effbcee13 --hash=sha256:7a66c7204d8869299919db4d5069a82f1561581af12b11b3c9f48c584eb8743d
+          pycparser==2.23 --hash=sha256:e5c6e8d3fbad53479cab09ac03729e0a9faf2bee3db8208a550daf5af81a5934
+          REQ
+          "$P/venv/bin/python" -I -m pip install --no-cache-dir --only-binary=:all: --require-hashes --disable-pip-version-check -r "$P/require.txt"
+      - name: Build 12 GB unmodified reference firmware
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          args=(-D "$PWD/device" --os macos-27 --uefi "$PWD/uefi-sheng" --target DEBUG)
+          python3 UniXNU/unixnu defconfig sheng_macos_defconfig "${args[@]}"
+          python3 UniXNU/unixnu build firmware "${args[@]}"
+          test "$(stat -f %z "$FD_PATH")" = 3145728
+          cp "$FD_PATH" "$RUNNER_TEMP/quiet/reference.fd"
+          shasum -a 256 "$RUNNER_TEMP/quiet/reference.fd"
+      - name: Apply splash and verify defaults
+        run: |
+          set -euo pipefail
+          python3 -m py_compile ui/quiet-start/apply_splash.py
+          python3 ui/quiet-start/apply_splash.py "$PWD/UniXNU" "$PWD/uefi-sheng" "$PWD/UniXNU/drivers/DarwinBoot"
+          git -C UniXNU diff --stat
+          git -C UniXNU/drivers/DarwinBoot diff --stat
+          git -C uefi-sheng diff --stat
+          git -C device diff --exit-code -- board.toml configs
+          mv uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB "$RUNNER_TEMP/quiet/reference-build"
+      - name: Build six-colour firmware using the same vendor inputs
+        run: |
+          set -euo pipefail
+          python3 UniXNU/unixnu build firmware -D "$PWD/device" --os macos-27 --uefi "$PWD/uefi-sheng" --target DEBUG --skip-preflight
+          test "$(stat -f %z "$FD_PATH")" = 3145728
+          cp "$FD_PATH" "$RUNNER_TEMP/quiet/rainbow.fd"
+          shasum -a 256 "$RUNNER_TEMP/quiet/rainbow.fd"
+      - name: Return the two firmware volumes in a sealed comparison bundle
+        run: |
+          set -euo pipefail
+          P="$RUNNER_TEMP/quiet"
+          cd "$P"
+          "$P/venv/bin/python" -I - <<'PY'
+          import hashlib, json, os, struct
+          from pathlib import Path
+          from nacl.public import PublicKey, SealedBox
+          old,new=(Path(n+'.fd').read_bytes() for n in ('reference','rainbow'))
+          if old==new or len(old)!=3145728 or len(old)!=len(new) or old[:72]!=new[:72]:
+              raise SystemExit('unexpected firmware comparison')
+          for data in (old,new):
+              if data[40:44]!=b'_FVH' or struct.unpack_from('<Q',data,32)[0]!=len(data) or sum(struct.unpack_from('<36H',data))&65535:
+                  raise SystemExit('wrong firmware geometry')
+          meta=dict(format='sheng-ui-v1',sha=os.environ['GITHUB_SHA'],run=os.environ['GITHUB_RUN_ID'],attempt=os.environ['GITHUB_RUN_ATTEMPT'],
+                    reference=hashlib.sha256(old).hexdigest(),rainbow=hashlib.sha256(new).hexdigest())
+          print(json.dumps(meta))
+          packet=json.dumps(meta,sort_keys=True).encode()+b'\n'+old+new
+          recipient=PublicKey(bytes.fromhex('3594df779b38ef95197e7a94c5dace04d4a8efbc10a41241e637ed340967d452'))
+          Path('comparison.box').write_bytes(SealedBox(recipient).encrypt(packet))
+          PY
+          shasum -a 256 comparison.box
+      - name: Upload encrypted firmware only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sheng-rainbow-fd-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quiet/comparison.box
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Firmware build diagnostics on failure
+        if: failure()
+        run: |
+          if [ -d UniXNU/out ]; then
+            find UniXNU/out -type f \( -name firmware.log -o -name firmware-preflight.log -o -name basetools.log \) -exec sh -c 'echo "$1"; grep -iE "error|failed|fatal|traceback|not found" "$1" | tail -25 | cut -c1-420; tail -10 "$1" | cut -c1-380' _ {} \;
+          fi
