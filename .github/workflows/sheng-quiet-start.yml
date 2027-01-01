@@ -1,5 +1,5 @@
 name: sheng-quiet-start
-run-name: "Sheng · 12 GB · rainbow handoff · B and C firmware"
+run-name: "Sheng · 12 GB · white splash · B and D firmware"
 on:
   push:
     branches: [ci/sheng-rainbow-12gb]
@@ -138,13 +138,23 @@ jobs:
           test "$(stat -f %z "$FD_PATH")" = 3145728
           cp "$FD_PATH" "$RUNNER_TEMP/quiet/reference.fd"
           shasum -a 256 "$RUNNER_TEMP/quiet/reference.fd"
-      - name: Apply the handoff experiment only on clean automatic boot
+      - name: Prepare D using the same white artwork at both boot stages
         run: |
           set -euo pipefail
           cmp "$RUNNER_TEMP/quiet/BootLogo.bmp" uefi-sheng/Silicon/Silicium/SiliciumPkg/Include/Resources/BootLogo.bmp
-          python3 ui/quiet-start/final_logo_trial.py "$PWD/UniXNU/package/UniXNUPkg/Library/UniXNULib"
+          P="$RUNNER_TEMP/quiet"
+          LIB="$PWD/UniXNU/package/UniXNUPkg/Library/UniXNULib"
+          cmp ui/quiet-start/RainbowSplash.h "$LIB/RainbowSplash.h"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 4 --retry-all-errors --max-time 45 'https://raw.githubusercontent.com/apple-oss-distributions/IOGraphics/76285384ff0ce63965a21b8023bf6d7e447fcc19/IOGraphicsFamily/AppleLogo2X.h' -o "$P/AppleLogo2X.h"
+          test "$(shasum -a 256 "$P/AppleLogo2X.h" | awk '{print $1}')" = b3fecb84afc89f6f830d0b9c133a633867aa87fde2a9f895e9fde4090c2ab5d1
+          node ui/quiet-start/white_boot.cjs "$P/AppleLogo2X.h" "$P/white"
+          test "$(shasum -a 256 "$P/white/BootLogo.bmp" | awk '{print $1}')" = 5ff24792c8ce9fffa38d92e9445f30b3b6107335315d5c621c55cf5e8e6c2898
+          test "$(shasum -a 256 "$P/white/RainbowSplash.h" | awk '{print $1}')" = 6576d293abf933311bcc200a9834cdb2406961badc0dde1845b2ae652df05b38
+          cp "$P/white/RainbowSplash.h" "$LIB/RainbowSplash.h"
+          cp "$P/white/BootLogo.bmp" uefi-sheng/Silicon/Silicium/SiliciumPkg/Include/Resources/BootLogo.bmp
+          git -C device diff --exit-code -- board.toml configs
           mv uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB "$RUNNER_TEMP/quiet/reference-build"
-      - name: Build C with handoff trial and unchanged menu recovery
+      - name: Build D with B startup options and white artwork
         run: |
           set -euo pipefail
           python3 UniXNU/unixnu build firmware -D "$PWD/device" --os macos-27 --uefi "$PWD/uefi-sheng" --target DEBUG --skip-preflight
@@ -166,11 +176,11 @@ jobs:
           for data in (old,new):
               if data[40:44]!=b'_FVH' or struct.unpack_from('<Q',data,32)[0]!=len(data) or sum(struct.unpack_from('<36H',data))&65535:
                   raise SystemExit('wrong firmware geometry')
-          meta=dict(format='sheng-ui-v3',sha=os.environ['GITHUB_SHA'],run=os.environ['GITHUB_RUN_ID'],attempt=os.environ['GITHUB_RUN_ATTEMPT'],
+          meta=dict(format='sheng-ui-v4',sha=os.environ['GITHUB_SHA'],run=os.environ['GITHUB_RUN_ID'],attempt=os.environ['GITHUB_RUN_ATTEMPT'],
                     reference=hashlib.sha256(old).hexdigest(),rainbow=hashlib.sha256(new).hexdigest())
           print(json.dumps(meta))
           packet=json.dumps(meta,sort_keys=True).encode()+b'\n'+old+new
-          recipient=PublicKey(bytes.fromhex('fa90d336f5fe0bd9df93388f04c34a8afc6fb4d5a71eaa8e9f595e30734cc130'))
+          recipient=PublicKey(bytes.fromhex('5f67a2b600d92b1de6fb19b0f8ded9fbebbdee6e48338a3f71a066b2cd94a82e'))
           Path('comparison.box').write_bytes(SealedBox(recipient).encrypt(packet))
           PY
           shasum -a 256 comparison.box
