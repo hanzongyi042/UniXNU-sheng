@@ -97,6 +97,57 @@ jobs:
             exit 1
           fi
 
+      - name: fix ShengSleep optional MIDR diagnostic
+        working-directory: device
+        run: |
+          set -euo pipefail
+          expected_blob="43ef1c9085bb14c0fea7aaa622b61ca660d4aa53"
+          actual_blob="$(git hash-object package/ShengSleep.cpp)"
+          if [ "$actual_blob" != "$expected_blob" ]; then
+            echo "ShengSleep.cpp blob mismatch: expected $expected_blob, got $actual_blob" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import pathlib
+
+          path = pathlib.Path("package/ShengSleep.cpp")
+          with path.open("r", encoding="utf-8", newline="") as handle:
+              text = handle.read()
+          lines = text.splitlines(keepends=True)
+          declaration = 'extern "C" volatile uint32_t armcpu_core_midr[16] __attribute__((weak_import));'
+          decl_lines = [i for i, line in enumerate(lines) if declaration in line]
+          if len(decl_lines) != 1:
+              raise SystemExit(f"expected exactly one armcpu_core_midr declaration, found {len(decl_lines)}")
+          starts = [i for i, line in enumerate(lines) if line.strip() == "if (&armcpu_core_midr) {"]
+          stops = [i for i, line in enumerate(lines) if line.strip() == "if (&armcpu_gic_boot) {"]
+          if len(starts) != 1 or len(stops) != 1:
+              raise SystemExit(f"expected one armcpu_core_midr block and one armcpu_gic_boot anchor, found {len(starts)} and {len(stops)}")
+          start, stop = starts[0], stops[0]
+          if stop <= start:
+              raise SystemExit("armcpu_core_midr block is not before armcpu_gic_boot")
+          if decl_lines[0] >= start:
+              raise SystemExit("armcpu_core_midr declaration is not before its block")
+          block = lines[start:stop]
+          if not any("[midr]" in line for line in block):
+              raise SystemExit("armcpu_core_midr block does not contain [midr]")
+          if block[-1].strip() != "}":
+              raise SystemExit("armcpu_core_midr block does not end at a closing brace")
+          drop = {decl_lines[0]} | set(range(start, stop))
+          new_text = "".join(line for i, line in enumerate(lines) if i not in drop)
+          if "armcpu_core_midr" in new_text:
+              raise SystemExit("armcpu_core_midr remains after intended removal")
+          if "if (&armcpu_gic_boot) {" not in new_text:
+              raise SystemExit("armcpu_gic_boot marker was affected")
+          with path.open("w", encoding="utf-8", newline="") as handle:
+              handle.write(new_text)
+          PY
+          git diff --check
+          {
+            echo "### Optional MIDR diagnostic omitted"
+            echo
+            echo "- Pinned PR 389 + ArmCpu PR 19 (2194370f7eec23847ae079b209cede4ebee54a4b) does not define armcpu_core_midr; omitted the optional [midr] diagnostic in package/ShengSleep.cpp."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: select Xcode
         run: |
           set -euo pipefail
