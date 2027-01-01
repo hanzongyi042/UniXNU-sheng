@@ -20,6 +20,13 @@ limits = ["Local overrides can select a different source from the published pin;
 next_action = ["Compare the effective status output whenever a profile, source or component selection changes."]
 
 [[area.evidence]]
+kind = "host"
+reference = ".github/workflows/package.yml"
+revision = "ecbe815cdc958ad3c1354329cdfb0b98f033463b"
+command = "scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --init-data"
+result = "Trial run 53081224426 on macos-26 packaged sheng 31326ea0 with ArmCpu 2194370f and UniXNU 114d5fa7. The runner omitted the optional MIDR report because ArmCpu does not export armcpu_core_midr. The manifest matched all three commits. The 71282688-byte boot-12gb.img, kernel.macho and payload.img were verified on the runner using disposable installation data. No images were published and no on-device sleep or performance tests were performed."
+
+[[area.evidence]]
 kind = "source"
 reference = "board.toml"
 result = "Enabled dpu-ubwc=2 and log-display=1 in macos-27.3-26C5035r kernel_args (900 B < 1000 B) on branch feat/ubwc-scanout-4."
