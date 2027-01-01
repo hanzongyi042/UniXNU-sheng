@@ -1,10 +1,10 @@
 name: package
-run-name: "Sheng PR 389 + ArmCpu 19 · 12 GB · 16K · queue ${{ inputs.queue_attempt || '1' }}/4"
+run-name: "Sheng v1.1.2 power update · 12 GB · 16K · queue ${{ inputs.queue_attempt || '1' }}/4"
 
 on:
   push:
     branches:
-      - ci/sheng-pm-389-19
+      - ci/sheng-pm-preserve
     paths:
       - .github/workflows/package.yml
   workflow_dispatch:
@@ -32,7 +32,7 @@ jobs:
     if: >-
       github.repository == 'hanzongyi042/UniXNU-sheng' &&
       !github.event.repository.private &&
-      github.ref == 'refs/heads/ci/sheng-pm-389-19' &&
+      github.ref == 'refs/heads/ci/sheng-pm-preserve' &&
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' &&
       (inputs.queue_attempt == '1' || inputs.queue_attempt == '2' ||
       inputs.queue_attempt == '3' || inputs.queue_attempt == '4')))
@@ -41,8 +41,49 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
+      - name: Prepare an ephemeral build key
+        id: pm
+        run: |
+          set -euo pipefail
+          umask 077
+          P="$RUNNER_TEMP/pm"
+          mkdir -p "$P/private"
+          chmod 700 "$P" "$P/private"
+          export P
+          for py in python3.13 python3.12 python3.14 python3.11 python3; do
+            if command -v "$py" >/dev/null && "$py" -c 'import sys; sys.exit(0 if (3,10)<=sys.version_info[:2]<=(3,14) else 1)'; then
+              "$py" -m venv "$P/venv"
+              break
+            fi
+          done
+          cat > "$P/require.txt" <<'REQ'
+          PyNaCl==1.6.2 --hash=sha256:c949ea47e4206af7c8f604b8278093b674f7c79ed0d4719cc836902bf4517465 --hash=sha256:622d7b07cc5c02c666795792931b50c91f3ce3c2649762efb1ef0d5684c81594
+          cffi==2.0.0 --hash=sha256:f73b96c41e3b2adedc34a7356e64c8eb96e03a3782b535e043a986276ce12a49 --hash=sha256:2de9a304e27f7596cd03d16f1b7c72219bd944e99cc52b84d0145aefb07cbd3c --hash=sha256:8eca2a813c1cb7ad4fb74d368c2ffbbb4789d377ee5bb8df98373c2cc0dee76c --hash=sha256:45d5e886156860dc35862657e1494b9bae8dfa63bf56796f2fb56e1679fc0bca --hash=sha256:c654de545946e0db659b3400168c9ad31b5d29593291482c43e3564effbcee13 --hash=sha256:7a66c7204d8869299919db4d5069a82f1561581af12b11b3c9f48c584eb8743d
+          pycparser==2.23 --hash=sha256:e5c6e8d3fbad53479cab09ac03729e0a9faf2bee3db8208a550daf5af81a5934
+          REQ
+          "$P/venv/bin/python" -I -m pip install --no-cache-dir --only-binary=:all: --require-hashes --disable-pip-version-check -r "$P/require.txt"
+          "$P/venv/bin/python" -I - <<'PY'
+          import os
+          from pathlib import Path
+          from nacl.public import PrivateKey
+          root = Path(os.environ['P'])
+          sk = PrivateKey.generate()
+          (root/'private/runner.sk').write_bytes(bytes(sk))
+          pk = bytes(sk.public_key).hex()
+          (root/'runner.pub').write_text(pk+'\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('pk='+pk+'\n')
+          PY
+
+      - name: Publish only the temporary public key
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pm-key-${{ github.run_attempt }}-${{ steps.pm.outputs.pk }}
+          path: ${{ runner.temp }}/pm/runner.pub
+          if-no-files-found: error
+          retention-days: 1
       - name: checkout device
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: UniXNU/UniXNU-sheng
           ref: 31326ea077b855a8d772d6f36365cde2adb8a4d8
@@ -51,7 +92,7 @@ jobs:
           persist-credentials: false
 
       - name: checkout UniXNU
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: UniXNU/UniXNU
           ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
@@ -60,7 +101,7 @@ jobs:
           persist-credentials: false
 
       - name: checkout NativeMetal
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: UniXNU/NativeMetal
           ref: 2ff51c48d99817a3ae586108388e8a3af4cd219b
@@ -69,7 +110,7 @@ jobs:
           persist-credentials: false
 
       - name: checkout uefi-sheng
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: UniXNU/uefi-sheng
           ref: f8cd5789f33614fabee0901fbb512b050efbaa58
@@ -219,17 +260,85 @@ jobs:
           done
           [ "$ok" = 1 ]
 
-      - name: package
+      - name: Receive authenticated installation inputs
+        timeout-minutes: 46
+        run: |
+          set -euo pipefail
+          umask 077
+          P="$RUNNER_TEMP/pm"
+          REF="refs/heads/ci/pm-in-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          REMOTE="https://github.com/$GITHUB_REPOSITORY.git"
+          git init -q "$P/inbox"
+          for ((i=0; i<120; i++)); do
+            if git -C "$P/inbox" fetch -q --no-tags --depth=1 "$REMOTE" "$REF" 2>/dev/null; then
+              break
+            fi
+            sleep 20
+          done
+          git -C "$P/inbox" rev-parse --verify --quiet 'FETCH_HEAD^{commit}' > /dev/null || { echo 'No authenticated input was provided in time'; exit 1; }
+          "$P/venv/bin/python" -I - <<'PY'
+          import os, hashlib, json, re, subprocess, uuid, zlib
+          from pathlib import Path
+          from nacl.public import PrivateKey, PublicKey, Box
+          root = Path(os.environ['RUNNER_TEMP'])/'pm'
+          private = root/'private'
+          def git(*a):
+              return subprocess.check_output(['git','-C',str(root/'inbox'),*a])
+          names = git('ls-tree','-r','--name-only','FETCH_HEAD','--','pieces/').decode().splitlines()
+          if not 1 <= len(names) <= 100 or names != [f'pieces/{i:03d}.box' for i in range(len(names))]:
+              raise SystemExit('Invalid encrypted input list')
+          data = bytearray()
+          for n in names:
+              obj='FETCH_HEAD:'+n
+              if not 0 < int(git('cat-file','-s',obj)) <= 24*1024*1024 - len(data):
+                  raise SystemExit('Invalid encrypted input length')
+              data.extend(git('cat-file','blob',obj))
+          session = os.environ['GITHUB_RUN_ID']+'-'+os.environ['GITHUB_RUN_ATTEMPT']
+          box = Box(PrivateKey((private/'runner.sk').read_bytes()), PublicKey(bytes.fromhex('b427b3c3ce4dacf68c673baa168fb115a473af181d754022ebd84c780154de24')))
+          clear = box.decrypt(bytes(data))
+          header, packed = clear.split(b'\n', 1)
+          meta = json.loads(header)
+          if meta['type']!='pm-in-1' or meta['session']!=session or meta['commit']!=os.environ['GITHUB_SHA']:
+              raise SystemExit('Wrong build session')
+          if not re.fullmatch('[0-9a-f]{8}', meta['platform']) or int(meta['platform'],16)==0:
+              raise SystemExit('Invalid platform input')
+          raw = zlib.decompress(packed)
+          if not 0 < len(raw) <= 64*1024*1024 or hashlib.sha256(raw).hexdigest()!=meta['digest']:
+              raise SystemExit('Invalid template integrity')
+          if str(uuid.UUID(meta['volume'])).upper()!=meta['volume']:
+              raise SystemExit('Invalid volume identifier')
+          (private/'data.dbr').write_bytes(raw)
+          (private/'platform').write_text(meta['platform']+'\n')
+          (private/'expected').write_bytes(header)
+          print('::add-mask::'+meta['platform'])
+          print('::add-mask::'+meta['volume'])
+          print('::add-mask::'+meta['volume'].lower())
+          print('::add-mask::'+meta['digest'])
+          print('Authenticated template received')
+          PY
+
+      - name: Package the 12 GB boot with the preserved template
         working-directory: device
         env:
-          UNIXNU_UNIQUE_CHIP_ID: "00000001"
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          UNIXNU_LAB_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
-          echo "::add-mask::$UNIXNU_LAB_PASSWORD"
-          export UNIXNU_LAB_PASSWORD
-          scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --init-data
+          umask 077
+          P="$RUNNER_TEMP/pm/private"
+          test -s "$P/data.dbr"
+          IFS= read -r UNIXNU_UNIQUE_CHIP_ID < "$P/platform"
+          export UNIXNU_UNIQUE_CHIP_ID
+          test -n "$UNIXNU_UNIQUE_CHIP_ID"
+          if ! scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --data-ramdisk "$P/data.dbr" >"$P/build.log" 2>&1; then
+            python3 -I - <<'PY'
+          from pathlib import Path
+          import os
+          log=(Path(os.environ['RUNNER_TEMP'])/'pm/private/build.log').read_text(errors='replace').lower()
+          classes=('no space left','xcode','invalid argument','unrecognized arguments','not found','linker command failed','data seed','timed out','http error','checksum','mismatch','failed to connect','traceback')
+          print('Packaging failed. Log categories:', ', '.join(t for t in classes if t in log[-6000:]) or 'unspecified')
+          PY
+            exit 1
+          fi
 
       - name: verify outputs
         env:
@@ -277,6 +386,79 @@ jobs:
           if not isinstance(main_rev, str) or main_rev != pinned_main:
               raise SystemExit(f"package.manifest.json: revisions[package:main]={main_rev!r}, expected pinned version {pinned_main!r}")
 
+          import re
+
+          if manifest.get("configuration") != "sheng_macos_defconfig":
+              raise SystemExit("manifest.configuration")
+          if manifest.get("os_profile") != "macos-27.3-26C5035r":
+              raise SystemExit("manifest.os_profile")
+
+          native_metal_rev = revisions.get("driver:NativeMetal")
+          if not isinstance(native_metal_rev, str) or native_metal_rev != "2ff51c48d99817a3ae586108388e8a3af4cd219b":
+              raise SystemExit("revisions[driver:NativeMetal]")
+          qcom_iris_rev = revisions.get("driver:QcomIris")
+          if not isinstance(qcom_iris_rev, str) or qcom_iris_rev != "3944d594347d39c4723e6fb41ac37018483e13e5":
+              raise SystemExit("revisions[driver:QcomIris]")
+
+          outputs = manifest.get("outputs")
+          if not isinstance(outputs, dict):
+              raise SystemExit("manifest.outputs")
+          output_names = {
+              "boot/boot-12gb.img": "boot.img",
+              "kernel/kernel.macho": "kernel.macho",
+              "payload/payload.img": "payload.img",
+          }
+          for rel, size, sha in evidence:
+              output_name = output_names.get(rel)
+              if output_name is None:
+                  raise SystemExit("manifest.outputs")
+              entry = outputs.get(output_name)
+              if not isinstance(entry, dict):
+                  raise SystemExit(f"manifest.outputs.{output_name}")
+              recorded_bytes = entry.get("bytes")
+              if type(recorded_bytes) is not int or recorded_bytes != size:
+                  raise SystemExit(f"manifest.outputs.{output_name}.bytes")
+              recorded_sha = entry.get("sha256")
+              if not isinstance(recorded_sha, str) or recorded_sha != sha:
+                  raise SystemExit(f"manifest.outputs.{output_name}.sha256")
+
+          kernel_command_line = manifest.get("kernel_command_line")
+          if not isinstance(kernel_command_line, str):
+              raise SystemExit("manifest.kernel_command_line")
+          kernel_tokens = kernel_command_line.split()
+          if any(token == "data-reset" or token.startswith("data-reset=") for token in kernel_tokens):
+              raise SystemExit("manifest.kernel_command_line")
+          required_kernel_args = {
+              "aks-data-identity": "1",
+              "aks-keybag": "1",
+              "data-persist": "2",
+              "cpufreq": "4",
+              "vsync": "120",
+          }
+          for key, value in required_kernel_args.items():
+              wanted = key + "=" + value
+              if kernel_tokens.count(wanted) != 1:
+                  raise SystemExit("manifest.kernel_command_line")
+              if sum(1 for token in kernel_tokens if token == key or token.startswith(key + "=")) != 1:
+                  raise SystemExit("manifest.kernel_command_line")
+
+          runtime = manifest.get("runtime")
+          runtime_inputs = runtime.get("inputs") if isinstance(runtime, dict) else None
+          expected_data_ramdisk = runtime_inputs.get("data_ramdisk") if isinstance(runtime_inputs, dict) else None
+          try:
+              data_dbr_digest = hashlib.sha256()
+              with open(os.environ["RUNNER_TEMP"] + "/pm/private/data.dbr", "rb") as handle:
+                  for chunk in iter(lambda: handle.read(1048576), b""):
+                      data_dbr_digest.update(chunk)
+              actual_data_ramdisk = data_dbr_digest.hexdigest()
+          except Exception:
+              raise SystemExit("manifest.runtime.inputs.data_ramdisk") from None
+          if not isinstance(expected_data_ramdisk, str) or actual_data_ramdisk != expected_data_ramdisk:
+              raise SystemExit("manifest.runtime.inputs.data_ramdisk")
+          runtime_uuid = runtime.get("data_volume_uuid") if isinstance(runtime, dict) else None
+          if not isinstance(runtime_uuid, str) or re.fullmatch(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}", runtime_uuid) is None:
+              raise SystemExit("manifest.runtime.data_volume_uuid")
+
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write("### package outputs\n\n")
               summary.write(f"- directory: `{work}`\n")
@@ -290,6 +472,54 @@ jobs:
               )
           PY
 
+      - name: Seal only the checked boot image and its manifest
+        env:
+          WORK_DIR: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+        run: |
+          set -euo pipefail
+          umask 077
+          "$RUNNER_TEMP/pm/venv/bin/python" -I - <<'PY'
+          from pathlib import Path
+          import hashlib, os, json
+          from nacl.public import Box, PrivateKey, PublicKey
+          p = Path(os.environ['RUNNER_TEMP'])/'pm'
+          priv = p/'private'
+          expected = json.loads((priv/'expected').read_bytes())
+          w = Path(os.environ['WORK_DIR'])
+          m = json.loads((w/'package.manifest.json').read_bytes())
+          if m['runtime']['data_volume_uuid']!=expected['volume'] or m['runtime']['inputs']['data_ramdisk']!=expected['digest']:
+              raise SystemExit('Installation identity mismatch')
+          boot=(w/'boot/boot-12gb.img').read_bytes()
+          if not boot.startswith(b'ANDROID!') or boot!= (w/'boot/boot.img').read_bytes() or hashlib.sha256(boot).hexdigest()!=m['outputs']['boot.img']['sha256']:
+              raise SystemExit('Boot verification failed')
+          msg = dict(type='pm-out-1',session=expected['session'],commit=os.environ['GITHUB_SHA'],manifest=m)
+          box = Box(PrivateKey((priv/'runner.sk').read_bytes()), PublicKey(bytes.fromhex('b427b3c3ce4dacf68c673baa168fb115a473af181d754022ebd84c780154de24')))
+          enc=box.encrypt(json.dumps(msg,separators=(',',':')).encode()+b'\n'+boot)
+          if box.decrypt(bytes(enc)).split(b'\n',1)[1]!=boot:
+              raise SystemExit('Output encryption failed')
+          (p/'boot.box').write_bytes(bytes(enc))
+          PY
+
+      - name: Return encrypted boot only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pm-encrypted-boot-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pm/boot.box
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Remove temporary key and inputs
+        if: always()
+        run: |
+          python3 -I - <<'PY'
+          from pathlib import Path
+          import os
+          folder = Path(os.environ['RUNNER_TEMP'])/'pm/private'
+          for name in ['runner.sk','platform','data.dbr','expected','build.log']:
+              (folder/name).unlink(missing_ok=True)
+          PY
+
   retry:
     name: capacity-retry
     needs: build
@@ -298,7 +528,7 @@ jobs:
       (needs.build.result == 'failure' || needs.build.result == 'cancelled') &&
       github.repository == 'hanzongyi042/UniXNU-sheng' &&
       !github.event.repository.private &&
-      github.ref == 'refs/heads/ci/sheng-pm-389-19'
+      github.ref == 'refs/heads/ci/sheng-pm-preserve'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -329,7 +559,7 @@ jobs:
           EVENT_PATH = os.environ.get("GITHUB_EVENT_PATH", "")
 
           ALLOWED_REPO = "hanzongyi042/UniXNU-sheng"
-          BRANCH = "ci/sheng-pm-389-19"
+          BRANCH = "ci/sheng-pm-preserve"
           ALLOWED_REF = "refs/heads/" + BRANCH
           WORKFLOW_FILE = "package.yml"
           WORKFLOW_PATH = ".github/workflows/package.yml"
