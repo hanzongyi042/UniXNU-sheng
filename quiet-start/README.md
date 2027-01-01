@@ -4,7 +4,7 @@ This experimental branch builds the UEFI firmware only. It targets the original 
 
 During the normal boot selection window, a centred six-colour logo replaces the menu for about 1.4 seconds. A short volume key press during the logo opens the standard menu. A failed handoff that returns to the boot manager also opens the menu. This cannot recover a hard hang after handoff. The existing confirmation for data initialization stays in place.
 
-The early Silicium boot graphic uses the same centred artwork. Only the normal system logo is changed. Firmware A retains the previous boot arguments. Firmware B tries the XNU `-noprogress` option on a clean automatic boot. The switch is handed to the loader in memory and is omitted for manual menu selection. It is an experiment and cannot control graphics drawn later by macOS.
+The early Silicium boot graphic uses the same centred artwork. Only the normal system logo is changed. The reference is now firmware B, which appends `-noprogress` on a clean automatic boot. Experimental firmware C adds only `-v` to the same handoff to test whether late boot graphics differ. The macOS profile's separate `vc-text` opt-in stays off. This does not guarantee silence or removal of any logo shown by the OS. Booting manually through the menu keeps the configured arguments untouched. No stored boot arguments, kernel binaries or volume contents are modified by this source change.
 
 Both firmware volumes are built on a standard hosted macOS runner from pinned upstream revisions. They are returned encrypted for a local comparison. Neither volume is a flashable Android boot image.
 

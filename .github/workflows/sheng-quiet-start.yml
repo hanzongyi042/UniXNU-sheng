@@ -1,5 +1,5 @@
 name: sheng-quiet-start
-run-name: "Sheng · 12 GB · rainbow continuity · A and B firmware"
+run-name: "Sheng · 12 GB · rainbow handoff · B and C firmware"
 on:
   push:
     branches: [ci/sheng-rainbow-12gb]
@@ -127,7 +127,8 @@ jobs:
           git -C UniXNU/drivers/DarwinBoot diff --stat
           git -C uefi-sheng diff --stat
           git -C device diff --exit-code -- board.toml configs
-      - name: Build A with both splash stages and original boot arguments
+          python3 ui/quiet-start/progress_trial.py "$PWD/UniXNU/package/UniXNUPkg/Library/UniXNULib"
+      - name: Build B as the two-stage reference
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
@@ -137,13 +138,13 @@ jobs:
           test "$(stat -f %z "$FD_PATH")" = 3145728
           cp "$FD_PATH" "$RUNNER_TEMP/quiet/reference.fd"
           shasum -a 256 "$RUNNER_TEMP/quiet/reference.fd"
-      - name: Add automatic boot display trial to B
+      - name: Apply the handoff experiment only on clean automatic boot
         run: |
           set -euo pipefail
           cmp "$RUNNER_TEMP/quiet/BootLogo.bmp" uefi-sheng/Silicon/Silicium/SiliciumPkg/Include/Resources/BootLogo.bmp
-          python3 ui/quiet-start/progress_trial.py "$PWD/UniXNU/package/UniXNUPkg/Library/UniXNULib"
+          python3 ui/quiet-start/final_logo_trial.py "$PWD/UniXNU/package/UniXNUPkg/Library/UniXNULib"
           mv uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB "$RUNNER_TEMP/quiet/reference-build"
-      - name: Build B with the XNU progress switch on automatic boot
+      - name: Build C with handoff trial and unchanged menu recovery
         run: |
           set -euo pipefail
           python3 UniXNU/unixnu build firmware -D "$PWD/device" --os macos-27 --uefi "$PWD/uefi-sheng" --target DEBUG --skip-preflight
@@ -165,11 +166,11 @@ jobs:
           for data in (old,new):
               if data[40:44]!=b'_FVH' or struct.unpack_from('<Q',data,32)[0]!=len(data) or sum(struct.unpack_from('<36H',data))&65535:
                   raise SystemExit('wrong firmware geometry')
-          meta=dict(format='sheng-ui-v2',sha=os.environ['GITHUB_SHA'],run=os.environ['GITHUB_RUN_ID'],attempt=os.environ['GITHUB_RUN_ATTEMPT'],
+          meta=dict(format='sheng-ui-v3',sha=os.environ['GITHUB_SHA'],run=os.environ['GITHUB_RUN_ID'],attempt=os.environ['GITHUB_RUN_ATTEMPT'],
                     reference=hashlib.sha256(old).hexdigest(),rainbow=hashlib.sha256(new).hexdigest())
           print(json.dumps(meta))
           packet=json.dumps(meta,sort_keys=True).encode()+b'\n'+old+new
-          recipient=PublicKey(bytes.fromhex('4cc3b16796a1bb14ae23c95557019839592660c0e99455e867a17b8069d50158'))
+          recipient=PublicKey(bytes.fromhex('fa90d336f5fe0bd9df93388f04c34a8afc6fb4d5a71eaa8e9f595e30734cc130'))
           Path('comparison.box').write_bytes(SealedBox(recipient).encrypt(packet))
           PY
           shasum -a 256 comparison.box
