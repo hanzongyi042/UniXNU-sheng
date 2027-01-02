@@ -250,6 +250,31 @@ jobs:
           printf '#version 450\nvoid main(){gl_Position=vec4(0.0);}\n' > "$RUNNER_TEMP/sample.vert"
           glslangValidator -V "$RUNNER_TEMP/sample.vert" -o "$RUNNER_TEMP/sample.spv"
           test -s "$RUNNER_TEMP/sample.spv"
+          # Make versioned kegs visible to UniXNU's default paths and NativeMetal's find_tool.
+          opt_root="$(brew --prefix)/opt"
+          [ "$opt_root" = /usr/local/opt ]
+          for tool in llvm lld; do
+            prefix="$(brew --prefix "$tool@20")"
+            if [ ! -e "$opt_root/$tool" ] && [ ! -L "$opt_root/$tool" ]; then
+              ln -s "$prefix" "$opt_root/$tool"
+            fi
+            test -d "$opt_root/$tool/bin"
+          done
+          export PATH="$PATH:$LLVM_PREFIX/bin:$LLD_PREFIX/bin"
+          mkdir "$RUNNER_TEMP/llvm-utils"
+          for bin in "$LLVM_PREFIX"/bin/llvm-* "$LLD_PREFIX"/bin/lld*; do
+            if [ -x "$bin" ]; then ln -s "$bin" "$RUNNER_TEMP/llvm-utils/$(basename "$bin")"; fi
+          done
+          echo "$RUNNER_TEMP/llvm-utils" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/llvm-utils:$PATH"
+          for n in llvm-objcopy llvm-nm llvm-objdump llvm-as llvm-lib llvm-rc lld-link; do
+            command -v "$n"
+          done
+          llvm-objcopy --version
+          test -x /usr/local/opt/llvm/bin/llvm-objcopy
+          cp "$RUNNER_TEMP/probe.o" "$RUNNER_TEMP/probe-copy.o"
+          llvm-objcopy "$RUNNER_TEMP/probe.o" "$RUNNER_TEMP/probe-copy.o"
+          lipo "$RUNNER_TEMP/probe-copy.o" -verify_arch arm64
           echo "LLVM_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
           echo "LLD_PREFIX=$LLD_PREFIX" >> "$GITHUB_ENV"
           BISON_PREFIX=$(brew --prefix bison)
