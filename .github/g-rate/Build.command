@@ -20,7 +20,7 @@ cp Info.plist "$app/Contents/Info.plist"
     -framework CoreGraphics -framework IOKit -o "$app/Contents/MacOS/ShengRate"
 /usr/bin/codesign --force --sign - --timestamp=none "$app"
 /usr/bin/codesign --verify --strict --verbose=2 "$app"
-/usr/bin/lipo -verify_arch arm64 "$app/Contents/MacOS/ShengRate"
+/usr/bin/lipo "$app/Contents/MacOS/ShengRate" -verify_arch arm64
 echo "已构建 $app"
 case "$task" in
   --check) exit 0 ;;
