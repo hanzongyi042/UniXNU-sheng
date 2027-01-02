@@ -1,0 +1,289 @@
+diff --git a/package/ShengPanelPower.h b/package/ShengPanelPower.h
+--- a/package/ShengPanelPower.h
++++ b/package/ShengPanelPower.h
+@@ -137,8 +137,23 @@
+ // after the PPS: 0x9d, then the frame rate controls for the 120/60 Hz modes (the AVR mode switches between them).
+ static const ShengPanelCmd sheng_nt36532e_post_pps[SHENG_NT36532E_POST_PPS] = {
+     {2, {0x9d, 0x01}}, {2, {0xb2, 0x91}}, {2, {0xb3, 0x40}}};
+ 
++uint32_t sheng_dpu9_committed_rate(void);
++
++// Copy one of the three post-PPS commands. As on the normal refresh path,
++// group 60/120 is the original default. Never edit the shared init table.
++static inline ShengPanelCmd sheng_nt36532e_wake_command(unsigned i, uint32_t hz)
++{
++    ShengPanelCmd c = sheng_nt36532e_post_pps[i];
++    const int group90 = hz == 30u || hz == 48u || hz == 50u || hz == 90u;
++    if (group90 || hz == 144u) {
++        if (c.bytes[0] == 0xb2u) c.bytes[1] = 0x00u;
++        if (c.bytes[0] == 0xb3u) c.bytes[1] = (uint8_t)(group90 ? 0x80u : 0x00u);
++    }
++    return c;
++}
++
+ // sheng_tianma_desc.dsc with the whole picture (dsi_timing_setup: pic_width is the mode's hdisplay, both links together)
+ // and first_line_bpg_offset=13 to match the bootloader's DPU 9.0 DSC encoder (DSIDSCProfileID=4) kept powered across standby.
+ static inline ShengDscInput sheng_nt36532e_dsc_input(void)
+ {
+diff --git a/package/ShengPanelPower.cpp b/package/ShengPanelPower.cpp
+--- a/package/ShengPanelPower.cpp
++++ b/package/ShengPanelPower.cpp
+@@ -28,8 +28,9 @@
+     uintptr_t va[3];
+     bool ready;
+     int state;   // ShengPanelPowerState (0 = Ready at boot)
+     uint32_t stats[8];
++    uint32_t lastColdRestore; // Last successful sequence: Hz << 16 | B2 << 8 | B3.
+ };
+ PanelPower *gPanel;
+ const uint32_t kPins[3] = {SHENG_PANEL_AVDD_GPIO, SHENG_PANEL_AVEE_GPIO, SHENG_PANEL_RESET_GPIO};
+ 
+@@ -210,8 +211,11 @@
+ extern "C" int sheng_panel_power_on_abortable(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes),
+                                               int (*aborted)(void *ctx), void *ctx) {
+     if (!gPanel || !send) return -1;
+     if (!sheng_panel_state_needs_init(gPanel->state)) return 0;
++    // Take one snapshot per complete sequence, including any retry. No live MMIO.
++    const uint32_t resumeHz = sheng_dpu9_committed_rate();
++    uint32_t resumeWord = resumeHz << 16u;
+     if (aborted && aborted(ctx)) return SHENG_PANEL_ERR_ABORTED;
+     const bool railsWereOn = sheng_panel_state_rails_on(gPanel->state) != 0;
+     const uint64_t t0 = mach_absolute_time();
+     const PanelPlanOutcome out = runPlanAbortable(1, railsWereOn, aborted, ctx);
+@@ -257,9 +261,12 @@
+         if (!bytes || send(ctx, packet, static_cast<uint32_t>(bytes))) failed = static_cast<int>(index);
+     }
+     for (unsigned i = 0; i < SHENG_NT36532E_POST_PPS && !failed; ++i) {
+         if (aborted && aborted(ctx)) return SHENG_PANEL_ERR_ABORTED;
+-        const ShengPanelCmd &c = sheng_nt36532e_post_pps[i];
++        // The default sheng_nt36532e_post_pps sequence stays intact for 60/120.
++        const ShengPanelCmd c = sheng_nt36532e_wake_command(i, resumeHz);
++        if (c.bytes[0] == 0xb2u) resumeWord |= (uint32_t)c.bytes[1] << 8u;
++        if (c.bytes[0] == 0xb3u) resumeWord |= (uint32_t)c.bytes[1];
+         const size_t bytes = sheng_dsi_pack_packet(0, sheng_dsi_data_type(c.len), c.bytes, c.len, 1, packet, sizeof packet);
+         ++index;
+         if (!bytes || send(ctx, packet, static_cast<uint32_t>(bytes))) failed = static_cast<int>(index);
+     }
+@@ -269,8 +276,9 @@
+     if (failed) {
+         gPanel->stats[3] = gPanel->stats[3] + 1;
+         gPanel->stats[4] = static_cast<uint32_t>(failed);
+     } else {
++        __atomic_store_n(&gPanel->lastColdRestore, resumeWord, __ATOMIC_RELEASE);
+         gPanel->stats[2] = gPanel->stats[2] + 1;
+     }
+     uint64_t ns = 0;
+     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+@@ -281,8 +289,12 @@
+ extern "C" int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes), void *ctx) {
+     return sheng_panel_power_on_abortable(send, nullptr, ctx);
+ }
+ 
++extern "C" uint32_t sheng_panel_last_cold_restore(void) {
++    return gPanel ? __atomic_load_n(&gPanel->lastColdRestore, __ATOMIC_ACQUIRE) : 0u;
++}
++
+ extern "C" int sheng_panel_power_stats(uint32_t out[8]) {
+     if (!gPanel) return 0;
+     for (unsigned i = 0; i < 8; ++i) out[i] = gPanel->stats[i];
+     return 1;
+diff --git a/package/ShengDpu9Backend.cpp b/package/ShengDpu9Backend.cpp
+--- a/package/ShengDpu9Backend.cpp
++++ b/package/ShengDpu9Backend.cpp
+@@ -45,8 +45,14 @@
+ // Successful presents: address flip, cursor, combined, full. Split-crop
+ // and refused fast hints are subsets, not additional frames.
+ uint32_t native_dpu9_motion_stats[7];
+ uint32_t native_dpu9_refresh_diag[11];
++// The panel resume worker must never take hwLock or access gated DPU registers.
++// Publish only the last accepted timing while still protected against standby.
++static uint32_t gShengCommittedRate;
++uint32_t sheng_dpu9_committed_rate(void) {
++    return __atomic_load_n(&gShengCommittedRate, __ATOMIC_ACQUIRE);
++}
+ bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
+ void native_adreno_scanout_released(void) __attribute__((weak_import));
+ bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
+ bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
+@@ -2003,8 +2009,9 @@
+     // Preserve any unlatched stop/blank/present protection across restart: if hardware has
+     // now latched the prior mask, retire/promote it; otherwise keep pendingFlushMask and
+     // slot protection intact so present/poll cannot drop protection on a still-scanning buffer.
+     st->refreshHz = refreshModeForHz(hz) ? hz : kShengDefaultHz;
++    __atomic_store_n(&gShengCommittedRate, st->refreshHz, __ATOMIC_RELEASE);
+     st->started = true;
+     st->hasLayout = false;
+     if (st->stopNeedsDetach) {
+         // Prior stop could not detach mixers while DISP_CC clocks were gated; starting resumes
+@@ -2869,8 +2876,10 @@
+                 err = dpu9FinishRefreshLocked(*st, latch);
+                 ok = (err == 0u);
+             }
+         }
++        // The timing latch, not the requested Hz or a late failure, selects cold FRC.
++        if (ok && switching) __atomic_store_n(&gShengCommittedRate, hz, __ATOMIC_RELEASE);
+     }
+     const bool currentMatchesOld = st->refreshHz == oldHz;
+     if (ok) {
+         if (switching && currentMatchesOld) ++st->refreshSwitches;
+diff --git a/package/BootDiagExport.c b/package/BootDiagExport.c
+--- a/package/BootDiagExport.c
++++ b/package/BootDiagExport.c
+@@ -654,8 +654,9 @@
+ extern int sheng_cpufreq_panel_off_park_control(int set, int value) __attribute__((weak_import));
+ extern int sheng_display_standby_control(int set, int value) __attribute__((weak_import));
+ extern int sheng_panel_power_control(int set, int value) __attribute__((weak_import));
+ extern int sheng_panel_power_stats(uint32_t out[8]) __attribute__((weak_import));
++extern uint32_t sheng_panel_last_cold_restore(void) __attribute__((weak_import));
+ extern int sheng_cpufreq_bright_save_control(int set, int value) __attribute__((weak_import));
+ extern int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
+ extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
+ extern volatile uint32_t native_ufs_readv_enabled __attribute__((weak_import));
+@@ -1824,8 +1825,14 @@
+     if (sheng_panel_power_stats(pp)) {
+       static const char f_pp[] BL_DC_STR =
+         "[panel power] en=%d cuts=%u cold_ups=%u inits=%u init_fail=%u fail_at=%u refused=%u up_ms=%u pps=%d\n";
+       DD_PUT(f_pp, sheng_panel_power_control(0, 0), pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6], (int32_t)pp[7]);
++      if (&sheng_panel_last_cold_restore) {
++        const uint32_t last = sheng_panel_last_cold_restore();
++        static const char f_cold[] BL_DC_STR =
++          "[panel restore] hz=%u b2=0x%x b3=0x%x\n";
++        DD_PUT(f_cold, last >> 16u, (last >> 8u) & 0xffu, last & 0xffu);
++      }
+     }
+   }
+   if (&native_wifi_aspm && native_wifi_aspm[0]) {
+     static const char f_waspm[] BL_DC_STR =
+diff --git a/package/tests/sheng_dpu9_backend_host.cpp b/package/tests/sheng_dpu9_backend_host.cpp
+--- a/package/tests/sheng_dpu9_backend_host.cpp
++++ b/package/tests/sheng_dpu9_backend_host.cpp
+@@ -925,9 +925,17 @@
+         mock.dsi[i][kDsiTotal] = ((currentVtotal - 1u) << 16) | (currentHtotal - 1u);
+     }
+     mock.mdp[sm8550_dpu9::kIntf1Base + kIntfLineCount] = kRefreshFirstLine;
+     mock.autoRefresh = true;
++    for (uint32_t hz : {90u, 60u, 90u, 120u, 90u}) {
++        assert(ops->setRefreshRate(ops->context, hz));
++        assert(ops->getRefreshRate(ops->context) == hz && sheng_dpu9_committed_rate() == hz);
++    }
++    assert(!ops->setRefreshRate(ops->context, 75u));
++    assert(sheng_dpu9_committed_rate() == 90u);
+     assert(ops->setRefreshRate(ops->context, 144u) && ops->getRefreshRate(ops->context) == 144u);
++    assert(sheng_dpu9_committed_rate() == 144u);
++    printf("G1 DPU latch and rejected mode checks PASS\n");
+     mock.autoRefresh = false;
+     assert(!ops->setRefreshRate(ops->context, 75u));
+     const uint8_t dcs[2] = {0x51u, 0xffu};
+     assert(ops->scheduleVfpDcs(ops->context, dcs, sizeof(dcs), 0u));
+diff --git a/package/tests/panel_power_host.c b/package/tests/panel_power_host.c
+--- a/package/tests/panel_power_host.c
++++ b/package/tests/panel_power_host.c
+@@ -175,10 +175,31 @@
+     // Abort return code must be disjoint from setup errors (-1..-3) and packet-index failures (-1..-94).
+     CHECK(SHENG_PANEL_ERR_ABORTED < -((int)SHENG_NT36532E_PRE_PPS + 3 + (int)SHENG_NT36532E_POST_PPS));
+ }
+ 
++#include <assert.h>
++static void g1_extra_checks(void)
++{
++    const uint32_t sequence[] = {0u, 90u, 60u, 90u, 120u, 30u, 144u, 50u, 48u, 75u, UINT32_MAX, 90u, 120u};
++    const uint8_t b2[] = {0x91,0,0x91,0,0x91,0,0,0,0,0x91,0x91,0,0x91};
++    const uint8_t b3[] = {0x40,0x80,0x40,0x80,0x40,0x80,0,0x80,0x80,0x40,0x40,0x80,0x40};
++    const uint8_t code[] = {0x9d,0xb2,0xb3};
++    const uint8_t original[] = {1,0x91,0x40};
++    for (unsigned n=0; n<sizeof(sequence)/sizeof(sequence[0]); ++n) {
++        const uint8_t expected[] = {1,b2[n],b3[n]};
++        for (unsigned i=0; i<3; ++i) {
++            const ShengPanelCmd c = sheng_nt36532e_wake_command(i,sequence[n]);
++            assert(c.len == 2 && c.bytes[0] == code[i] && c.bytes[1] == expected[i]);
++            assert(sheng_nt36532e_post_pps[i].bytes[1] == original[i]);
++            assert(memcmp(c.bytes+2,sheng_nt36532e_post_pps[i].bytes+2,sizeof(c.bytes)-2u) == 0);
++        }
++    }
++    printf("G1 13 interleaved mode and fallback cases PASS\n");
++}
++
+ int main(void)
+ {
++    g1_extra_checks();
+     long_packet_layout();
+     pps_fields();
+     init_sequence_matches_linux();
+     panel_power_order();
+diff --git a/scripts/check-panel-power-host.py b/scripts/check-panel-power-host.py
+--- a/scripts/check-panel-power-host.py
++++ b/scripts/check-panel-power-host.py
+@@ -82,8 +82,13 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include "ShengPanelPower.h"
++static uint32_t gMockHz = 120u;
++static uint32_t gHzReads = 0u;
++static uint8_t gLastB2 = 0u, gLastB3 = 0u;
++static bool gRace = false;
++extern "C" uint32_t sheng_dpu9_committed_rate(void) { ++gHzReads; return gMockHz; }
+ static unsigned gChecks = 0;
+ #define CHECK(x) do { if (!(x)) { fprintf(stderr, "panel_abort:%d: FAILED: %s\n", __LINE__, #x); exit(1); } ++gChecks; } while (0)
+ using IOMemoryMap = void;
+ static uint64_t gNowMs = 0;
+@@ -98,10 +103,24 @@
+ #include "panel-power-abort.inc"
+ static int abortCb(void *) {
+     return (gAbortNow || gSleeps >= gAbortAfterSleeps || gSends >= gAbortAfterSends) ? 1 : 0;
+ }
+-static int sendCb(void *, const uint8_t *, uint32_t) {
++static int sendCb(void *, const uint8_t *packet, uint32_t bytes) {
+     ++gSends;
++    if (gSends == SHENG_NT36532E_PRE_PPS + 4u) {
++        CHECK(bytes == 4u && packet[0] == 0x9du && packet[1] == 0x01u);
++    }
++    if (gSends == SHENG_NT36532E_PRE_PPS + 5u || gSends == SHENG_NT36532E_PRE_PPS + 6u) {
++        CHECK(bytes == 4u && packet[2] == 0x15u && packet[3] == 0x80u);
++        if (gSends == SHENG_NT36532E_PRE_PPS + 5u) {
++            CHECK(packet[0] == 0xb2u);
++            gLastB2 = packet[1];
++            if (gRace) gMockHz = 120u;
++        } else {
++            CHECK(packet[0] == 0xb3u);
++            gLastB3 = packet[1];
++        }
++    }
+     if (gFailOnSend && gSends == gFailOnSend) return -1;
+     if (gSends >= gAbortAfterSends) gAbortNow = true;
+     return 0;
+ }
+@@ -199,8 +218,33 @@
+     CHECK(sheng_panel_power_on_abortable(sendCb, abortCb, nullptr) == 0);
+     CHECK(gSends == kTotalPackets && p.state == ShengPanelStateReady && !sheng_panel_power_needs_init());
+     CHECK(p.stats[1] == 1u && p.stats[2] == 1u && p.stats[3] == 0u);
+ 
++    struct Expected {uint32_t hz; uint8_t b2,b3;};
++    const Expected cases[] = {{120,0x91,0x40},{90,0,0x80},{60,0x91,0x40},{90,0,0x80},
++                              {144,0,0},{50,0,0x80},{48,0,0x80},{30,0,0x80},{0,0x91,0x40}};
++    for (const auto &v: cases) {
++        resetHarness(p, ShengPanelStateOff, 0u, 0u, 0u);
++        gMockHz = v.hz; gHzReads = 0u; gRace = v.hz == 90u;
++        gLastB2 = gLastB3 = 0xffu;
++        CHECK(sheng_panel_power_on(sendCb, nullptr) == 0);
++        CHECK(gSends == kTotalPackets && gHzReads == 1u);
++        CHECK(gLastB2 == v.b2 && gLastB3 == v.b3);
++        const uint32_t expected = (v.hz << 16u) | (uint32_t(v.b2) << 8u) | v.b3;
++        CHECK(sheng_panel_last_cold_restore() == expected);
++        CHECK(sheng_panel_power_on(sendCb, nullptr) == 0);
++        CHECK(gSends == kTotalPackets && gHzReads == 1u);
++    }
++    gRace = false;
++    resetHarness(p, ShengPanelStateOff, 0u, 0u, 0u);
++    gMockHz = 90u; gFailOnSend = kTotalPackets;
++    CHECK(sheng_panel_power_on(sendCb, nullptr) == -int(kTotalPackets));
++    CHECK(sheng_panel_last_cold_restore() == 0u && p.stats[2] == 0u);
++    gFailOnSend = 0u; gSends = 0u;
++    CHECK(sheng_panel_power_on(sendCb, nullptr) == 0);
++    CHECK(sheng_panel_last_cold_restore() == ((90u << 16u) | 0x80u));
++    CHECK(p.stats[2] == 1u && p.stats[3] == 1u);
++    printf("G1 cold FRC packet, retry, snapshot and warm-skip checks PASS\n");
+     printf("panel power abort host: %u checks PASS\n", gChecks);
+     return 0;
+ }
+ ''')

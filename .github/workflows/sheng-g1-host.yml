@@ -1,0 +1,112 @@
+name: sheng-g1-host
+run-name: "Sheng G1 panel host preflight"
+on:
+  push:
+    branches: [ci/sheng-g1-host-20270102]
+    paths: ['.github/workflows/sheng-g1-host.yml', 'g-display/**']
+permissions:
+  contents: read
+jobs:
+  host:
+    if: github.repository == 'hanzongyi042/UniXNU-sheng' && !github.event.repository.private
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - name: checkout device
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: f2fb2f282437f0b2a0429e8857b07e20892c94a9
+          path: device
+          submodules: recursive
+          persist-credentials: false
+
+      - name: checkout UniXNU
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+
+      - name: pin ArmCpu PR 19
+        env:
+          ARMCPU_SHA: 2194370f7eec23847ae079b209cede4ebee54a4b
+        run: |
+          set -euo pipefail
+          git -C UniXNU/drivers/ArmCpu fetch --no-tags --depth=1 origin refs/pull/19/head
+          fetched="$(git -C UniXNU/drivers/ArmCpu rev-parse --verify 'FETCH_HEAD^{commit}')"
+          if [ "$fetched" != "$ARMCPU_SHA" ]; then
+            echo "ArmCpu FETCH_HEAD mismatch: expected $ARMCPU_SHA, got $fetched" >&2
+            exit 1
+          fi
+          git -C UniXNU/drivers/ArmCpu checkout --detach "$ARMCPU_SHA"
+          git -C UniXNU add -- drivers/ArmCpu
+          head_sha="$(git -C UniXNU/drivers/ArmCpu rev-parse --verify HEAD)"
+          gitlink="$(git -C UniXNU ls-files --stage -- drivers/ArmCpu | awk '{print $1, $2}')"
+          if [ "$head_sha" != "$ARMCPU_SHA" ] || [ "$gitlink" != "160000 $ARMCPU_SHA" ]; then
+            echo "ArmCpu checkout verification failed: HEAD=$head_sha index=$gitlink" >&2
+            exit 1
+          fi
+
+      - name: Checkout the G1 integration rules
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: overlay
+          persist-credentials: false
+          sparse-checkout: g-display
+
+      - name: Pin WLAN, USB and UFS driver revisions
+        run: |
+          set -euo pipefail
+          pin() {
+            local driver="$1" num="$2" target="$3" base="$4" path="device/drivers/$1"
+            test "$(git -C "$path" rev-parse HEAD)" = "$base"
+            git -C "$path" fetch --quiet --no-tags --depth=1 origin "refs/pull/$num/head"
+            test "$(git -C "$path" rev-parse FETCH_HEAD)" = "$target"
+            git -C "$path" checkout --quiet --detach "$target"
+            git -C device add -- "drivers/$driver"
+            test "$(git -C device ls-files -s "drivers/$driver" | awk '{print $1,$2}')" = "160000 $target"
+          }
+          pin Ath12kWifi 35 6f50d56d20afcd9be2131b50516474ac4fc042e1 247804bdb864f8ac7c7f3f105ed00954ebaae171
+          pin QcomDwc3 9 8c427270bb09c2b89963d4041ccb5a8dd177f003 61dec8a73bf578217fca406339cb4948a5466fa8
+          pin ShengUfs 32 f8c9f3758cbe7a3f85aac1d0f7ff1a312f4c8ca6 d9cdb02ce0f9a601224612cbbc791dc71c101801
+          python3 overlay/g-display/adapt.py device
+          test "$(git -C NativeMetal rev-parse HEAD)" = "ad9c3c73d621cbc8bb000a9ad49753fbf02b0c12"
+          git -C UniXNU/drivers/NativeMetal fetch --no-tags -q --depth=1 "$PWD/NativeMetal" HEAD
+          test "$(git -C UniXNU/drivers/NativeMetal rev-parse FETCH_HEAD)" = "ad9c3c73d621cbc8bb000a9ad49753fbf02b0c12"
+          git -C UniXNU/drivers/NativeMetal checkout -q --detach ad9c3c73d621cbc8bb000a9ad49753fbf02b0c12
+          git -C UniXNU add -- drivers/NativeMetal
+          python3 -B overlay/g-display/g.py device UniXNU UniXNU/drivers/GopFramebuffer
+          python3 -B overlay/g-display/g1.py device
+          git -C UniXNU diff --check
+          git -C device diff --check
+
+      - name: Verify the sheng SoC timing kit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/UniXNU-sm8550-common
+          ref: e595ea04228e89752c1081a75bdcdbc513c473d9
+          path: UniXNU-sm8550-common
+          persist-credentials: false
+
+      - name: Check panel, power manager and lid sleep on the host
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 scripts/check-sheng-sleep-host.py
+          python3 scripts/check-qcom-pmgr-host.py
+          python3 scripts/check-panel-power-host.py
+          python3 scripts/check-display-standby-host.py
+          python3 scripts/check-backlight-curve-host.py
+          python3 -B - <<'PY'
+          import sys, pathlib, os
+          sys.path.insert(0,'scripts')
+          import sheng_dpu9_frontend as gp
+          from pathlib import Path
+          dest=Path(os.environ['RUNNER_TEMP'])/'display-abi'
+          gp.stage_frontend(Path('../UniXNU/drivers/GopFramebuffer'),Path('package/display'),dest)
+          PY
+          python3 scripts/check-dpu9-backend-host.py --gop "$RUNNER_TEMP/display-abi" --kit ../UniXNU-sm8550-common/kits/Sm8550Platform
+
