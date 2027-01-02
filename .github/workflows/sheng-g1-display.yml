@@ -37,7 +37,7 @@ jobs:
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' &&
       (inputs.queue_attempt == '1' || inputs.queue_attempt == '2' ||
       inputs.queue_attempt == '3' || inputs.queue_attempt == '4')))
-    runs-on: xcode-27
+    runs-on: macos-26-intel
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -59,7 +59,7 @@ jobs:
           done
           cat > "$P/require.txt" <<'REQ'
           PyNaCl==1.6.2 --hash=sha256:c949ea47e4206af7c8f604b8278093b674f7c79ed0d4719cc836902bf4517465 --hash=sha256:622d7b07cc5c02c666795792931b50c91f3ce3c2649762efb1ef0d5684c81594
-          cffi==2.0.0 --hash=sha256:f73b96c41e3b2adedc34a7356e64c8eb96e03a3782b535e043a986276ce12a49 --hash=sha256:2de9a304e27f7596cd03d16f1b7c72219bd944e99cc52b84d0145aefb07cbd3c --hash=sha256:8eca2a813c1cb7ad4fb74d368c2ffbbb4789d377ee5bb8df98373c2cc0dee76c --hash=sha256:45d5e886156860dc35862657e1494b9bae8dfa63bf56796f2fb56e1679fc0bca --hash=sha256:c654de545946e0db659b3400168c9ad31b5d29593291482c43e3564effbcee13 --hash=sha256:7a66c7204d8869299919db4d5069a82f1561581af12b11b3c9f48c584eb8743d
+          cffi==2.0.0 --hash=sha256:b4c854ef3adc177950a8dfc81a86f5115d2abd545751a304c5bcf2c2c7283cfe --hash=sha256:6d02d6655b0e54f54c4ef0b94eb6be0607b70853c45ce98bd278dc7de718be5d --hash=sha256:00bdf7acc5f795150faa6957054fbbca2439db2f775ce831222b66f192f03beb --hash=sha256:fc33c5141b55ed366cfaad382df24fe7dcbc686de5be719b207bb248e3053dc5 --hash=sha256:f73b96c41e3b2adedc34a7356e64c8eb96e03a3782b535e043a986276ce12a49 --hash=sha256:2de9a304e27f7596cd03d16f1b7c72219bd944e99cc52b84d0145aefb07cbd3c --hash=sha256:8eca2a813c1cb7ad4fb74d368c2ffbbb4789d377ee5bb8df98373c2cc0dee76c --hash=sha256:45d5e886156860dc35862657e1494b9bae8dfa63bf56796f2fb56e1679fc0bca --hash=sha256:c654de545946e0db659b3400168c9ad31b5d29593291482c43e3564effbcee13 --hash=sha256:7a66c7204d8869299919db4d5069a82f1561581af12b11b3c9f48c584eb8743d
           pycparser==2.23 --hash=sha256:e5c6e8d3fbad53479cab09ac03729e0a9faf2bee3db8208a550daf5af81a5934
           REQ
           "$P/venv/bin/python" -I -m pip install --no-cache-dir --only-binary=:all: --require-hashes --disable-pip-version-check -r "$P/require.txt"
@@ -202,12 +202,11 @@ jobs:
       - name: select Xcode
         run: |
           set -euo pipefail
-          if [ "$(uname -m)" != "arm64" ]; then
-            echo "runner architecture $(uname -m) is not arm64" >&2
-            exit 1
-          fi
-          XCODE_DEV="/Applications/Xcode_27.2.app/Contents/Developer"
+          test "$(uname -m)" = x86_64
+          XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
           test -d "$XCODE_DEV"
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos clang -arch arm64 -x c -c /dev/null -o "$RUNNER_TEMP/probe.o"
+          lipo "$RUNNER_TEMP/probe.o" -verify_arch arm64
           [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
@@ -218,10 +217,22 @@ jobs:
           echo "free disk space: $((AVAIL_KB / 1048576)) GiB"
 
       - name: tools
+        timeout-minutes: 22
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
+          set -euo pipefail
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          LLVM_PREFIX=$(brew --prefix llvm@20)
+          test -x "$LLVM_PREFIX/bin/clang"
+          "$LLVM_PREFIX/bin/clang" --version
+          brew install --force-bottle bison dtc
+          brew install --force-bottle --ignore-dependencies lld@20
+          LLD_PREFIX=$(brew --prefix lld@20)
+          "$LLD_PREFIX/bin/lld-link" --version
+          brew install mtools
+          brew install blacktop/tap/ipsw
+          echo "LLVM_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
+          echo "LLD_PREFIX=$LLD_PREFIX" >> "$GITHUB_ENV"
           BISON_PREFIX=$(brew --prefix bison)
           {
             echo "$HOME/.cargo/bin"
@@ -250,6 +261,7 @@ jobs:
           fi
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
+          rustup target add --toolchain "$RUST_CHANNEL" aarch64-apple-darwin
 
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
@@ -753,8 +765,8 @@ jobs:
               if build.get("status") != "completed" or build.get("conclusion") not in ("cancelled", "failure"):
                   return skip("no unsuccessful completed build")
               labels = build.get("labels") or []
-              if "xcode-27" not in labels:
-                  return skip(f"build labels {labels!r} do not include xcode-27")
+              if "macos-26-intel" not in labels:
+                  return skip(f"build labels {labels!r} do not include macos-26-intel")
               if build.get("runner_id") != 0 or build.get("runner_name"):
                   return skip("build job acquired a runner")
               if build.get("steps") != []:
