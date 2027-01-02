@@ -1,0 +1,20 @@
+name: sheng-g-rate
+run-name: "Sheng G rate policy and arm64 menu utility"
+on:
+  push:
+    branches: [ci/sheng-g-rate-20270102]
+    paths: ['.github/g-rate/**', '.github/workflows/sheng-g-rate.yml']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'hanzongyi042/UniXNU-sheng' && !github.event.repository.private
+    runs-on: macos-26-intel
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/g-rate
+      - name: Exercise policy cases and cross-compile arm64
+        run: /bin/bash .github/g-rate/Build.command --check
