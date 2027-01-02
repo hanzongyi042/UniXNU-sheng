@@ -1,0 +1,34 @@
+name: sheng-g1-shader
+run-name: "G1 standalone shader compiler"
+on:
+  push:
+    branches: [ci/sheng-g1-host-20270102]
+    paths: ['.github/workflows/sheng-g1-shader.yml']
+permissions: {}
+jobs:
+  check:
+    if: github.repository == 'hanzongyi042/UniXNU-sheng' && !github.event.repository.private
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - name: Compile the validator from pinned sources with the installed CMake
+        run: |
+          set -euo pipefail
+          # Use the pinned upstream standalone compiler and the installed CMake.
+          cmake --version
+          g="$RUNNER_TEMP/glslang"
+          mkdir -p "$g/src" "$g/bin"
+          curl -fLsS --retry 3 -o "$g/source.tgz" https://github.com/KhronosGroup/glslang/archive/refs/tags/16.7.0.tar.gz
+          echo "68b6beb0d4575fdac61b0530a46a427993543124f751fd08954048b4bf6ec04e  $g/source.tgz" | shasum -a 256 -c -
+          tar -xzf "$g/source.tgz" --strip-components 1 -C "$g/src"
+          cmake -G Ninja -S "$g/src" -B "$g/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" -DENABLE_OPT=OFF -DENABLE_HLSL=OFF -DBUILD_EXTERNAL=OFF -DGLSLANG_TESTS=OFF -DENABLE_GLSLANG_BINARIES=ON -DENABLE_SPIRV=ON
+          cmake --build "$g/build" --target glslang-standalone --parallel 4
+          cp "$g/build/StandAlone/glslang" "$g/bin/glslang"
+          ln -s glslang "$g/bin/glslangValidator"
+          export PATH="$g/bin:$PATH"
+          echo "$g/bin" >> "$GITHUB_PATH"
+          command -v glslangValidator
+          glslangValidator --version
+          printf '#version 450\nvoid main(){gl_Position=vec4(0.0);}\n' > "$RUNNER_TEMP/sample.vert"
+          glslangValidator -V "$RUNNER_TEMP/sample.vert" -o "$RUNNER_TEMP/sample.spv"
+          test -s "$RUNNER_TEMP/sample.spv"
