@@ -1,0 +1,21 @@
+{
+  "input": {
+    "package/ShengPanelPower.h": "5570f66aaec933965a4d4cf1dcb014e0701f4846803fe824444a93b888caa105",
+    "package/ShengPanelPower.cpp": "2af4512d243f318837738e494341f9a1f17ee13d3c02df7177d3c7e3219764f6",
+    "package/ShengDpu9Backend.cpp": "cb674e2831b664572d4827feb1a3cdf5af1640cbacff5bd4fb1500d186a4321f",
+    "package/BootDiagExport.c": "619554c184fa2a1292658ed0adc90973d27843d2ec9ccd82f39c5417b1c52a51",
+    "package/tests/sheng_dpu9_backend_host.cpp": "5bf923b85f3b7214124b9136f7338d83d54faccf21825453fbc2939143b013a0",
+    "package/tests/panel_power_host.c": "7e96d05f155c419f4ef2f8fa8689b20fdd1de351ef31f25cfe87cb8ad7b04f30",
+    "scripts/check-panel-power-host.py": "8264c3e1ebe9f0b9c18264d7bc9a282c0b3a77cd9fefefd5e2bd8b4f1b4a54e3"
+  },
+  "output": {
+    "package/ShengPanelPower.h": "e98b96c6e2576f77544c23d340c423074c48e9a4cb23dc10efdad3c24eda3268",
+    "package/ShengPanelPower.cpp": "d54068635d15cfa84f6dbfc1f2ca0f1478a880e32c1a63a23f912b6a695a5141",
+    "package/ShengDpu9Backend.cpp": "e4ee9cbcd9b8f310b5fea637f42d3c3eee63f3ecad75c88e2b6e729a618475d9",
+    "package/BootDiagExport.c": "648b1636ad4af9650655cd013834f557a752fdfb1766da72190f72dbaf1e68b7",
+    "package/tests/sheng_dpu9_backend_host.cpp": "1532994e4ef090e66b32c44c25f0cef06d58a7be04063b1c5b4e88b0ff9a7990",
+    "package/tests/panel_power_host.c": "696689488182ebf88c4f5752abbe46d943ea0102c58b0ba017cb0f7bc44463ee",
+    "scripts/check-panel-power-host.py": "1c6cc104d84b7b841d2687409540f27093d378ff09248af19fba4ee3959205cf"
+  },
+  "patch": "3bd2835594e96fca4bbac178313b40e84549caafd0726446e206d2b0e820219e"
+}
