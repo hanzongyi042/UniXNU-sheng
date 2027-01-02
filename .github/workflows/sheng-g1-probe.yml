@@ -1,0 +1,30 @@
+name: sheng-g1-probe
+run-name: "G1 Intel tool dependencies"
+on:
+  push:
+    branches: [ci/sheng-g1-host-20270102]
+    paths: ['.github/workflows/sheng-g1-probe.yml']
+permissions: {}
+jobs:
+  probe:
+    if: github.repository == 'hanzongyi042/UniXNU-sheng' && !github.event.repository.private
+    runs-on: macos-26-intel
+    timeout-minutes: 12
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - name: Check dependency availability only
+        run: |
+          set -euo pipefail
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          LLVM_PREFIX=$(brew --prefix llvm@20)
+          test -x "$LLVM_PREFIX/bin/clang"
+          "$LLVM_PREFIX/bin/clang" --version
+          brew install --force-bottle bison dtc
+          brew install --force-bottle --ignore-dependencies lld@20
+          LLD_PREFIX=$(brew --prefix lld@20)
+          "$LLD_PREFIX/bin/lld-link" --version
+          brew install mtools
+          brew install blacktop/tap/ipsw
+          for x in mcopy mformat dtc fdtget fdtput ipsw; do command -v "$x";done
