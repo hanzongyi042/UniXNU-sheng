@@ -1,20 +1,44 @@
 name: sheng-g-rate
-run-name: "ShengRate 0.2 AppKit menu and reading policy"
+run-name: "ShengRate 0.2 · package verified arm64 client"
 on:
   push:
     branches: [ci/sheng-g1-rate-20270102]
-    paths: ['.github/g-rate/**', '.github/workflows/sheng-g-rate.yml']
+    paths: ['.github/workflows/sheng-g-rate.yml']
 permissions:
   contents: read
 jobs:
-  check:
+  package:
     if: github.repository == 'hanzongyi042/UniXNU-sheng' && !github.event.repository.private
     runs-on: macos-26-intel
-    timeout-minutes: 12
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           sparse-checkout: .github/g-rate
-      - name: Exercise policy cases and cross-compile arm64
-        run: /bin/bash .github/g-rate/Build.command --check
+      - name: Package unchanged sources from the checked commit
+        working-directory: .github/g-rate
+        run: |
+          set -euo pipefail
+          test "$(git hash-object ShengRate.m)" = "dc309f5cb7dcb9d5a3436537ccc8183d91b2914c"
+          test "$(git hash-object AutoRate.h)" = "44dd53929df37a3dcbeb4faa85947d1b964dfd3b"
+          test "$(git hash-object Info.plist)" = "fcae2e6d3955803b894288ec9249355708c80a30"
+          app="$RUNNER_TEMP/ShengRate.app"
+          mkdir -p "$app/Contents/MacOS"
+          cp Info.plist "$app/Contents/"
+          /usr/bin/xcrun --sdk macosx clang -mmacosx-version-min=13.0 -arch arm64 -fobjc-arc -Wall -Werror \
+              -Wno-deprecated-declarations -O2 ShengRate.m -framework AppKit -framework Foundation \
+              -framework CoreGraphics -framework IOKit -o "$app/Contents/MacOS/ShengRate"
+          /usr/bin/codesign --force --sign - --timestamp=none "$app"
+          /usr/bin/codesign --verify --strict --verbose=2 "$app"
+          /usr/bin/lipo "$app/Contents/MacOS/ShengRate" -verify_arch arm64
+          cd "$RUNNER_TEMP"
+          /usr/bin/zip -X -q -r ShengRate-Mac-arm64.zip ShengRate.app
+          /usr/bin/shasum -a 256 ShengRate-Mac-arm64.zip ShengRate.app/Contents/MacOS/ShengRate
+      - name: Return the application only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shengrate-02-mac
+          path: ${{ runner.temp }}/ShengRate-Mac-arm64.zip
+          if-no-files-found: error
+          retention-days: 1
