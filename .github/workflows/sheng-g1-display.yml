@@ -37,7 +37,7 @@ jobs:
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' &&
       (inputs.queue_attempt == '1' || inputs.queue_attempt == '2' ||
       inputs.queue_attempt == '3' || inputs.queue_attempt == '4')))
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -206,17 +206,8 @@ jobs:
             echo "runner architecture $(uname -m) is not arm64" >&2
             exit 1
           fi
-          XCODE_DEV=""
-          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
-            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
-          else
-            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
-            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
-              XCODE_DEV="$LATEST_26/Contents/Developer"
-            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
-              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
-            fi
-          fi
+          XCODE_DEV="/Applications/Xcode_27.2.app/Contents/Developer"
+          test -d "$XCODE_DEV"
           [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
@@ -762,8 +753,8 @@ jobs:
               if build.get("status") != "completed" or build.get("conclusion") not in ("cancelled", "failure"):
                   return skip("no unsuccessful completed build")
               labels = build.get("labels") or []
-              if "macos-26" not in labels:
-                  return skip(f"build labels {labels!r} do not include macos-26")
+              if "xcode-27" not in labels:
+                  return skip(f"build labels {labels!r} do not include xcode-27")
               if build.get("runner_id") != 0 or build.get("runner_name"):
                   return skip("build job acquired a runner")
               if build.get("steps") != []:
