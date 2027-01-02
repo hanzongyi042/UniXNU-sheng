@@ -1,0 +1,41 @@
+name: sheng-g1-xcode
+run-name: "G1 Xcode cross-build tools"
+on:
+  push:
+    branches: [ci/sheng-g1-host-20270102]
+    paths: ['.github/workflows/sheng-g1-xcode.yml']
+permissions: {}
+jobs:
+  toolchain:
+    if: github.repository == 'hanzongyi042/UniXNU-sheng' && !github.event.repository.private
+    runs-on: macos-26-intel
+    timeout-minutes: 5
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - name: Inspect native and cross compilers without device inputs
+        run: |
+          set -euo pipefail
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos clang -arch arm64 -x c -c /dev/null -o "$RUNNER_TEMP/empty.o"
+          file "$RUNNER_TEMP/empty.o"
+          for name in llvm@20 llvm lld bison mtools unifdef ipsw glslang dtc rustup; do
+            brew list --versions "$name" || true
+          done
+          for name in lld-link clang llvm-lib llvm-rc llvm-objcopy bison python3 cmake rustup ninja dtc mcopy ipsw unifdef zstd glslangValidator aea compression_tool; do
+            echo "probe $name $(command -v "$name" || echo absent)"
+          done
+          ls /usr/local/opt/llvm@20/bin | grep -E 'llvm-lib$|llvm-rc$|lld|clang$|objcopy|llvm-nm$' || true
+          find /usr/local/opt/llvm@20/ /Applications/Xcode_26.6.app/Contents/Developer/Toolchains/ -name 'lld-link' -o -name ld.lld -o -name 'lld' || true
+          python3 - <<'PY'
+          import urllib.request as req, json
+          for name in ['dtc','mtools','bison','unifdef','glslang','lld','lld@20']:
+              try:
+                  with req.urlopen('https://formulae.brew.sh/api/formula/'+name+'.json',timeout=8) as q:
+                      print('Intel bottles',name, [x for x in json.load(q)['bottle']['stable']['files'] if 'arm64' not in x and 'linux' not in x])
+              except Exception as e: print(name,type(e).__name__)
+          PY
