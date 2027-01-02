@@ -217,7 +217,7 @@ jobs:
           echo "free disk space: $((AVAIL_KB / 1048576)) GiB"
 
       - name: tools
-        timeout-minutes: 22
+        timeout-minutes: 34
         run: |
           set -euo pipefail
           export HOMEBREW_NO_INSTALL_CLEANUP=1
@@ -231,6 +231,13 @@ jobs:
           "$LLD_PREFIX/bin/lld-link" --version
           brew install mtools
           brew install blacktop/tap/ipsw
+          # NativeMetal uses the Mesa compiler during this build.
+          brew install glslang
+          command -v glslangValidator
+          glslangValidator --version
+          printf '#version 450\nvoid main(){gl_Position=vec4(0.0);}\n' > "$RUNNER_TEMP/sample.vert"
+          glslangValidator -V "$RUNNER_TEMP/sample.vert" -o "$RUNNER_TEMP/sample.spv"
+          test -s "$RUNNER_TEMP/sample.spv"
           echo "LLVM_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
           echo "LLD_PREFIX=$LLD_PREFIX" >> "$GITHUB_ENV"
           BISON_PREFIX=$(brew --prefix bison)
