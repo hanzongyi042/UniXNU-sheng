@@ -1,0 +1,35 @@
+{
+  "files": {
+    "device.patch": "3ade35165a36157a125c2361b9c1b0b3ddcece31529e849b7e5c9c700c069ae1",
+    "build.patch": "f6260b929d2dc375386d6d64012739e3ab9535d00a3856b61680798ee1fe2d4b",
+    "panel.patch": "4cc65c6e3bd210c7bcbfe8c49d2ae16a6166700c54c009f14dab0421a70c10dd",
+    "sheng-arm64-tlbirange.patch": "a39c4eac85ad492538d75caaf4d68a031044d411c79a895da8108202cd859af2"
+  },
+  "front_final": "679db91fff9d18c80328c250e7e117d5cf3c57f611eb2051923316481ce66d8e",
+  "outputs": {
+    "board": {
+      "package/display/F-standby.patch": "b4ce6756ab04e298d8a0ac80d72d6df5146b15db35163a7eccbbd52dcf98dcf8",
+      "package/display/G-panel.patch": "4cc65c6e3bd210c7bcbfe8c49d2ae16a6166700c54c009f14dab0421a70c10dd",
+      "patches/xnu-12377/sheng-arm64-tlbirange.patch": "a39c4eac85ad492538d75caaf4d68a031044d411c79a895da8108202cd859af2",
+      "scripts/build-display-override.py": "050a2e74f079d464d1ccd59e8e7669e12d0493d9af56da8d13da5f269d71e0e4",
+      "board.toml": "5b0ebae3dfe6d1a7f0eed41c9fbe0ce133afab2fbb2af908691d5396ade8a901",
+      "package/AppleARMBacklight.cpp": "a1ef0e44551251014d980256d24d4d8a01628e15a0bf17bc7865a3a40fae8b4d",
+      "package/BootDiagExport.c": "619554c184fa2a1292658ed0adc90973d27843d2ec9ccd82f39c5417b1c52a51",
+      "package/ShengAls.c": "7a46b1bacc4499256c83c607baf7a4b1738f38d5904dce1f82cfe7db711a830c",
+      "package/ShengDisplayStandby.cpp": "e925c9a069dc0eedac32c55ebc1be22b086dea5ebacd6f5b8f20307be5943a50",
+      "package/ShengDpu9Backend.cpp": "cb674e2831b664572d4827feb1a3cdf5af1640cbacff5bd4fb1500d186a4321f",
+      "package/ShengSleep.cpp": "fe6ca1b4ab44562eedda2dcd3bc6dbf57476f7f6ca1344c42639768337b253a0",
+      "package/TouchProbe.cpp": "87b030b7671b38d0b4686464032b432eba49946abf64b53fb592f049e2b2f34f",
+      "package/tests/sheng_dpu9_backend_host.cpp": "5bf923b85f3b7214124b9136f7338d83d54faccf21825453fbc2939143b013a0",
+      "patches/xnu-12377/series": "b1611df4a7a6571871d6bf98f32e1b4a890e76e1f38da3dd7de131085d0f871c",
+      "scripts/sheng_dpu9_frontend.py": "fd9b0bd8d2786067e425fb7cd9a4002cccefbfdb3c4a2eeb58d12c2c2b609593"
+    },
+    "core": {
+      "scripts/build-boot-runtime.py": "41dec2502b40e17bcd4f8324139b685c8a189c6f0c1707a95f2fd70740c0c439",
+      "scripts/build-native-metal-plugin.py": "68c442db9f6fca997aad057a30b5f7b170310fd248d372b9bf24c1f23c7766af",
+      "scripts/test-runtime-inputs.py": "d5a87f07c4dcbc765caedac48b81ef05fafd22a719da15dca5ee544893a8c883",
+      "scripts/unixnu/kernel.py": "b2a176b14384dce2f1183a7b9f3853c2bd45c10013acc5a45c728403a0fe8e79",
+      "scripts/unixnu/runtime.py": "9a08b91a2fbb5dd6c55b40a49a3669a6353e2eeab4a635e9d03ac81987a990b0"
+    }
+  }
+}

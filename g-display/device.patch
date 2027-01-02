@@ -1,0 +1,1063 @@
+diff --git a/board.toml b/board.toml
+index 75d9b3f..e658125 100644
+--- a/board.toml
++++ b/board.toml
+@@ -385,6 +385,8 @@ ramdisk_max_bytes = 199229440
+ "bluetooth_target" = "macos27"
+ "wifi_bin_prefix" = "bin"
+ "firmware_tools" = ["scripts/stage-video-firmware.py", "scripts/stage-devauth-firmware.py"]
++# Device-specific panel override for the built-in XMI 0x8550 panel, staged into the macOS Data addon.
++"addon_tools" = ["scripts/build-display-override.py"]
+ 
+ ["os_overrides"."macos-27.3-26C5035r"]
+ "remove" = [
+diff --git a/package/AppleARMBacklight.cpp b/package/AppleARMBacklight.cpp
+--- a/package/AppleARMBacklight.cpp
++++ b/package/AppleARMBacklight.cpp
+@@ -45,6 +45,16 @@ extern "C" {extern volatile int32_t native_backlight_stats[16];}
+ // The last brightness asked for: [0] level, [1] fade in milliseconds; [2] request timer runs, [3] fades begun from a request; [4] interrupts
+ // with no status bit set, [5] the last status an interrupt saw.
+ extern "C" {volatile int32_t native_backlight_request[6];}
++// Brightness path diagnostics for mode-switch jumps: totals by request key, and the last large goal jumps with caller pid/name.
++extern "C" {
++volatile uint32_t native_backlight_req_total[4];
++volatile uint32_t native_backlight_suppressed[2];
++volatile uint32_t native_backlight_jump_log[8][6];
++char native_backlight_jump_name[8][20];
++volatile uint32_t native_backlight_jump_seq;
++}
++extern "C" int proc_selfname(char *, int) __attribute__((weak_import));
++extern "C" int proc_selfpid(void) __attribute__((weak_import));
+ // Stage 1A KTZ8866A/B BL_EN (0x08 bit 6) gating telemetry: [0] gate enabled, [1] eng A readback,
+ // [2] eng B readback, [3] disable writes ok, [4] enable writes ok, [5] live enabled mask (bit 0/1).
+ extern "C" {volatile uint32_t native_backlight_bl_en[6];}
+@@ -69,6 +79,7 @@ extern "C" __attribute__((weak, visibility("hidden"))) bool native_legacy_displa
+     __atomic_store_n(&gWakeFrameApiStubHit, 1u, __ATOMIC_RELAXED);
+     return false;
+ }
++extern "C" __attribute__((weak, visibility("hidden"))) uint64_t native_legacy_display_mode_switch_time(void) { return 0; }
+ 
+ namespace {
+ constexpr uint64_t kGcc = 0x100000, kSeA = 0xa84000, kSeB = 0x988000;
+@@ -126,6 +137,9 @@ volatile uint32_t gSystemAsleep;
+ // again after a frame with a surface came: the panel is dark too. gDisplayOn is 1 once such a frame came, so that a system wake that
+ // ends with the display still off leaves the panel dark.
+ volatile uint32_t gDisplayOff, gDisplayOn = 1;
++// Last non-zero panel level so a display-off request (0) cannot leave the panel dark when the
++// compositor turns the display back on without resending a brightness value.
++volatile uint32_t gLastPositiveLevel;
+ // 1 from the has-powered-on notification or the display coming on until confirmed presentation or fallback timeout.
+ // gSystemAsleep tracks PM sleep separately from gWaitingForFrame so a wake while displayOn==0 still arms later display(true).
+ volatile uint32_t gWaitingForFrame, gWaking, gArmedWakeGen;
+@@ -517,7 +531,10 @@ class ShengBacklight : public IOService {
+             __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
+             notifyAlsDisplayLocked(1);
+             shouldLight = true;
+-            if (self->published) self->setLevel(self->level);
++            uint32_t lightLevel = self->level;
++            if (!lightLevel) lightLevel = __atomic_load_n(&gLastPositiveLevel, __ATOMIC_ACQUIRE);
++            if (lightLevel) self->level = lightLevel;
++            if (self->published) self->setLevel(lightLevel);
+         }
+         if (shouldLight) {
+             IOLog("sheng backlight: panel back to its level %llu ms after the wake or the display coming on%s\n",
+@@ -570,6 +587,7 @@ class ShengBacklight : public IOService {
+     }
+ #endif
+     void setLevel(uint32_t value) {
++        if (value) __atomic_store_n(&gLastPositiveLevel, value, __ATOMIC_RELEASE);
+         const uint32_t scaled = sheng_backlight_lpm_scale(value, sheng_power_read_mode());
+         const bool dark = lid_backlight_dark(
+                               __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
+@@ -665,7 +683,13 @@ class ShengBacklight : public IOService {
+ #endif
+         const struct {const char *key; uint32_t nits;} products[] = {{"LminProduct", kMinNits}, {"LmidProduct", kMidNits}};
+         for (const auto &product : products) {
+-            if (OSNumber *value = OSNumber::withNumber(product.nits, 32)) {
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++            // WindowServer reads these as 16.16 fixed-point nits; passing bare nits made them 65536x too small.
++            const uint64_t encoded = (uint64_t)product.nits << 16;
++#else
++            const uint64_t encoded = product.nits;
++#endif
++            if (OSNumber *value = OSNumber::withNumber(encoded, 32)) {
+                 setProperty(product.key, value);
+                 value->release();
+             }
+@@ -858,15 +884,38 @@ public:
+         if (!dictionary) return kIOReturnBadArgument;
+         // iPadOS 27 sends signed 16.16 nits and ramps them itself (zero or less is the display going dark); iPadOS 17 sends a level and a
+         // fade period in 16.16 seconds.
++        OSNumber *nitsValue = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"));
++        OSNumber *brightnessValue = OSDynamicCast(OSNumber, dictionary->getObject("brightness"));
++        const uint32_t rawReq = nitsValue ? nitsValue->unsigned32BitValue()
++                                          : brightnessValue ? brightnessValue->unsigned32BitValue() : 0u;
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++        // WindowServer sends a spurious fixed 400-nit request right after setDigitalOutMode on a refresh-rate change while
++        // its own CoreBrightness state stays at the user's brightness. Ignore only that exact value within 2 s of a mode switch.
++        if (nitsValue && rawReq == (400u << 16)) {
++            const uint64_t switchedAt = native_legacy_display_mode_switch_time();
++            if (switchedAt != 0) {
++                const uint64_t nowAbs = mach_absolute_time();
++                uint64_t ns = 0;
++                if (nowAbs >= switchedAt) absolutetime_to_nanoseconds(nowAbs - switchedAt, &ns);
++                if (ns < 2000000000ull) {
++                    __atomic_fetch_add(&native_backlight_suppressed[0], 1u, __ATOMIC_RELAXED);
++                    __atomic_store_n(&native_backlight_suppressed[1], rawReq, __ATOMIC_RELAXED);
++                    return kIOReturnSuccess;
++                }
++            }
++        }
++#endif
++        const uint32_t reqMask = (nitsValue ? 1u : 0u) | (brightnessValue ? 2u : 0u) |
++                                 (dictionary->getObject("FadePeriod") ? 4u : 0u);
+         uint32_t goal;
+         uint64_t milliseconds = 0;
+-        if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
+-            const int32_t requestedNits = (int32_t)nits->unsigned32BitValue();
++        if (nitsValue) {
++            const int32_t requestedNits = (int32_t)nitsValue->unsigned32BitValue();
+             goal = levelForNits(requestedNits);
+             if (&sheng_als_notify_manual && requestedNits > 0) sheng_als_notify_manual(requestedNits);
+-        } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
++        } else if (brightnessValue) {
+             OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
+-            const int32_t requested = (int32_t)brightness->unsigned32BitValue();
++            const int32_t requested = (int32_t)brightnessValue->unsigned32BitValue();
+             goal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
+             milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16 : 0;
+             if (milliseconds > 5000) milliseconds = 5000;
+@@ -876,6 +925,25 @@ public:
+         } else {
+             return kIOReturnSuccess;
+         }
++        __atomic_fetch_add(&native_backlight_req_total[0], 1u, __ATOMIC_RELAXED);
++        if ((reqMask & 3u) == 1u) __atomic_fetch_add(&native_backlight_req_total[1], 1u, __ATOMIC_RELAXED);
++        else if ((reqMask & 3u) == 2u) __atomic_fetch_add(&native_backlight_req_total[2], 1u, __ATOMIC_RELAXED);
++        else if ((reqMask & 3u) == 3u) __atomic_fetch_add(&native_backlight_req_total[3], 1u, __ATOMIC_RELAXED);
++        if (goal > level + 128u || level > goal + 128u) {
++            const uint32_t seq = __atomic_fetch_add(&native_backlight_jump_seq, 1u, __ATOMIC_RELAXED);
++            const uint32_t slot = seq & 7u;
++            char name[20] = {};
++            int pid = 0;
++            if (&proc_selfname) proc_selfname(name, sizeof(name) - 1);
++            if (&proc_selfpid) pid = proc_selfpid();
++            native_backlight_jump_log[slot][0] = reqMask;
++            native_backlight_jump_log[slot][1] = rawReq;
++            native_backlight_jump_log[slot][2] = goal;
++            native_backlight_jump_log[slot][3] = level;
++            native_backlight_jump_log[slot][4] = (uint32_t)pid;
++            native_backlight_jump_log[slot][5] = seq;
++            memcpy((char *)native_backlight_jump_name[slot], name, sizeof(name));
++        }
+         bump(1);
+         native_backlight_request[0] = (int32_t)goal;
+         native_backlight_request[1] = (int32_t)milliseconds;
+diff --git a/package/BootDiagExport.c b/package/BootDiagExport.c
+index 1e61c8e..9c6028d 100644
+--- a/package/BootDiagExport.c
++++ b/package/BootDiagExport.c
+@@ -667,11 +667,21 @@ extern int armcpu_stats_row(unsigned idx, char *buf, size_t cap) __attribute__((
+ extern volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));
+ extern volatile int32_t boot_reset_wdt_sleep[3] __attribute__((weak_import));
+ extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
++extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
++extern volatile int32_t native_backlight_request[6] __attribute__((weak_import));
++extern volatile uint32_t native_backlight_req_total[4] __attribute__((weak_import));
++extern volatile uint32_t native_backlight_jump_log[8][6] __attribute__((weak_import));
++extern char native_backlight_jump_name[8][20] __attribute__((weak_import));
++extern volatile uint32_t native_backlight_jump_seq __attribute__((weak_import));
++extern volatile uint32_t native_backlight_suppressed[2] __attribute__((weak_import));
+ extern int sheng_display_standby_diag_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
+ extern size_t native_ufs_stats_text(char *buf, size_t cap) __attribute__((weak_import));
+ extern volatile uint32_t native_wifi_aspm[6] __attribute__((weak_import));
+ extern volatile uint32_t native_touch_stage_done __attribute__((weak_import));
+ extern volatile uint32_t native_touch_frames __attribute__((weak_import));
++extern volatile uint32_t native_touch_valid __attribute__((weak_import));
++extern volatile uint32_t native_touch_loop_step __attribute__((weak_import));
++extern volatile uint32_t native_touch_cost[9] __attribute__((weak_import));
+ extern volatile int native_touch_error __attribute__((weak_import));
+ extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
+ extern volatile uint32_t native_touch_wake_diag[6] __attribute__((weak_import));
+@@ -1380,6 +1390,7 @@ extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_im
+ extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
+ extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
+ extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
++extern volatile uint32_t native_dpu9_refresh_diag[11] __attribute__((weak_import));
+ extern volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
+ extern volatile uint32_t native_dpu9_live_diag[16] __attribute__((weak_import));
+ extern uint32_t native_dpu9_layer_stats[2][5] __attribute__((weak_import));
+@@ -1495,6 +1506,12 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
+       "[dpu9] reg=%d pres=%d fast=%d full=%d lat=%d hbb=%d err=%d dcs=%d\n";
+     const volatile int32_t *s = native_dpu9_stats;
+     DD_PUT(f_dpu9, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
++    if (&native_dpu9_refresh_diag) {
++      static const char f_ref[] BL_DC_STR =
++        "[dpu9 refresh] attempts=%u ok=%u fail=%u err=%u req=%u intf_vp=%u dsi_total=0x%x cur=%u frc=%u/%u/%u\n";
++      const volatile uint32_t *r = native_dpu9_refresh_diag;
++      DD_PUT(f_ref, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10]);
++    }
+     if (&native_dpu9_ubwc_diag) {
+       static const char f_ubwc[] BL_DC_STR =
+         "[dpu9 ubwc] mode=%d ready=%u dec=%x mdss144=%x ctrl2=%u pred=%u flips=%u uerr=%u last=%x reg=%u hbb=%u\n";
+@@ -1652,6 +1669,31 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
+     const volatile uint32_t *be = native_backlight_bl_en;
+     DD_PUT(f_blen, be[0], be[1], be[2], be[3], be[4], be[5]);
+   }
++  if (&native_backlight_req_total) {
++    static const char f_blreq[] BL_DC_STR =
++      "[backlight req] total=%u nits=%u brightness=%u both=%u jumps=%u last_goal=%d fade=%d\n";
++    const volatile uint32_t *rt = native_backlight_req_total;
++    const volatile int32_t *rq = NULL;
++    if (&native_backlight_request) rq = native_backlight_request;
++    DD_PUT(f_blreq, rt[0], rt[1], rt[2], rt[3],
++           &native_backlight_jump_seq ? (unsigned)native_backlight_jump_seq : 0u,
++           rq ? rq[0] : -1, rq ? rq[1] : -1);
++    if (&native_backlight_suppressed) {
++      static const char f_blsup[] BL_DC_STR = "[backlight suppressed] count=%u raw=0x%x\n";
++      DD_PUT(f_blsup, native_backlight_suppressed[0], native_backlight_suppressed[1]);
++    }
++    if (&native_backlight_jump_log && &native_backlight_jump_name && &native_backlight_jump_seq) {
++      static const char f_bljump[] BL_DC_STR =
++        "[backlight jump] seq=%u mask=0x%x raw=0x%x goal=%u old=%u pid=%u name=%.19s\n";
++      const uint32_t total = native_backlight_jump_seq;
++      const uint32_t n = total < 8u ? total : 8u;
++      for (unsigned j = 0; j < n; ++j) {
++        const uint32_t slot = (total - n + j) & 7u;
++        const volatile uint32_t *r = native_backlight_jump_log[slot];
++        DD_PUT(f_bljump, r[5], r[0], r[1], r[2], r[3], r[4], (const char *)native_backlight_jump_name[slot]);
++      }
++    }
++  }
+   if (&sheng_display_standby_diag_row) {
+     char drow[256];
+     static const char f_drow[] BL_DC_STR = "%s\n";
+@@ -1693,7 +1735,7 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
+   }
+   if (&native_touch_stage_done) {
+     static const char f_touch[] BL_DC_STR =
+-      "[touch] st=%u fr=%u err=%d irq=%u/%u/%u wake=%u/%u/%u/%u rc=%d fw=0x%x\n";
++      "[touch] st=%u fr=%u err=%d irq=%u/%u/%u wake=%u/%u/%u/%u rc=%d fw=0x%x lp=%u val=%u aux=%u inv=%u\n";
+     const uint32_t i0 = &native_touch_irq_stats ? native_touch_irq_stats[0] : 0u;
+     const uint32_t i1 = &native_touch_irq_stats ? native_touch_irq_stats[1] : 0u;
+     const uint32_t i2 = &native_touch_irq_stats ? native_touch_irq_stats[2] : 0u;
+@@ -1704,7 +1746,11 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
+     const int32_t w4 = &native_touch_wake_diag ? (int32_t)native_touch_wake_diag[4] : 0;
+     const uint32_t w5 = &native_touch_wake_diag ? native_touch_wake_diag[5] : 0u;
+     DD_PUT(f_touch, native_touch_stage_done, &native_touch_frames ? native_touch_frames : 0u,
+-           &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5);
++           &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5,
++           &native_touch_loop_step ? native_touch_loop_step : 0u,
++           &native_touch_valid ? native_touch_valid : 0u,
++           &native_touch_filter ? native_touch_filter[0] : 0u,
++           &native_touch_cost ? native_touch_cost[3] : 0u);
+     // Panel off and lid closed now; frames with fingers, collecting the reference, suppressed as a palm; frames skipped at rest;
+     // reference rebuilds after rest and after abnormal frames; the interrupt line.
+     static const char f_touch2[] BL_DC_STR = "[touch state] off=%u lid=%u hit=%u ref=%u palm=%u skip=%u reb=%u/%u pin=%u\n";
+diff --git a/package/ShengDisplayStandby.cpp b/package/ShengDisplayStandby.cpp
+index fb06f2a..9decf32 100644
+--- a/package/ShengDisplayStandby.cpp
++++ b/package/ShengDisplayStandby.cpp
+@@ -19,6 +19,7 @@
+ #include <pexpert/pexpert.h>
+ #include <string.h>
+ #include "ShengDisplayStandby.h"
++#include "ShengPanelPower.h"
+ extern "C" {
+ int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx, uint32_t *outCpu, uint64_t *outAffinity) __attribute__((weak_import));
+ bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
+@@ -133,10 +134,13 @@ inline void syncMmioReadyLocked(const StandbyState *st) {
+     if (!st) return;
+     const bool sleeping = st->inSystemSleep ||
+         __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
++    // Modes 0/1 never gate the display clocks: audit sampling (BootLog every 2 s, sysctl) during
++    // DarkWake must not mark MMIO unready just because the system sleep flag is set.
++    const bool sleepGate = sleeping && st->mode >= SHENG_DISP_MODE_SOFT;
+     const bool hwReady = st->audit.mmio_ready != 0u &&
+         sheng_disp_cbcr_is_running(st->audit.mdp) != 0;
+     const int ready = sheng_disp_mmio_ready_state(
+-        st->state, sleeping ? 1 : 0, st->clocksGated ? 1 : 0, hwReady ? 1u : 0u);
++        st->state, sleepGate ? 1 : 0, st->clocksGated ? 1 : 0, hwReady ? 1u : 0u);
+     __atomic_store_n(&gMmioReady, ready ? 1u : 0u, __ATOMIC_RELEASE);
+ }
+ 
+@@ -391,6 +395,94 @@ bool sendDualDsiPacket(StandbyState *st, const uint8_t *packet, uint32_t bytes,
+     return false;
+ }
+ 
++constexpr uint32_t kDsiXmlTrigCtrl = 0x080u;
++constexpr uint32_t kDsiTrigBlockDmaWithinFrame = 1u << 12;
++constexpr uint32_t kDsiXmlDmaScheduleCtrl = 0x0fcu;   // physical 0x100 on DSI 6G v2.2+
++constexpr uint32_t kDsiDmaScheduleEnable = 1u << 28;
++// (vtotal - vsync_start) + vdisplay + 1 = (vsync + vbp) + vdisplay + 1.
++constexpr uint32_t kShengDmaScheduleLine = (2u + 138u) + 2032u + 1u;
++
++// Video-mode batched DCS long writes in high-speed mode, mirroring Linux
++// msm_dsi_host_cmd_tx() / dsi_cmd_dma_tx(). DSI 6G v2.2+ hardware DMA scheduling
++// targets the first VFP line so the panel command lands inside the current
++// frame's VBLANK instead of waiting for VIDEO_DONE + several ms. Used only when
++// the panel frame-rate control group changes.
++bool sendDualDsiVideoDcsLongBatch(StandbyState *st, const uint8_t *packets, uint32_t bytes) {
++    if (!st->dmaBuf || !st->dmaPa || !st->dsi[0].va || !st->dsi[1].va ||
++        !packets || !bytes || (bytes & 3u) || bytes > 1024u) return false;
++    const uint64_t t0 = mach_absolute_time();
++    memcpy(st->dmaBuf, packets, bytes);
++    for (uint32_t line = 0; line < bytes; line += 64u) {
++        cleanDmaLine(reinterpret_cast<const uint8_t *>(st->dmaBuf) + line);
++    }
++
++    uint32_t savedDmaCtl[2] = {0u, 0u};
++    uint32_t savedCtrl[2] = {0u, 0u};
++    for (unsigned i = 0; i < 2; ++i) {
++        const uintptr_t va = st->dsi[i].va;
++        savedDmaCtl[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL));
++        savedCtrl[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL));
++        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL),
++             (savedDmaCtl[i] & ~SHENG_DSI_CMD_DMA_BROADCAST_EN & ~SHENG_DSI_CMD_DMA_LOW_POWER) |
++             SHENG_DSI_CMD_DMA_FROM_FB);
++        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL),
++             savedCtrl[i] | SHENG_DSI_CTRL_ENABLE | SHENG_DSI_CTRL_CMD_MODE_EN);
++        const uint32_t trig = rd32(va, sheng_dsi_reg_off(kDsiXmlTrigCtrl));
++        wr32(va, sheng_dsi_reg_off(kDsiXmlTrigCtrl), trig | kDsiTrigBlockDmaWithinFrame);
++        const uint32_t intr = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
++        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL),
++             sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE | SHENG_DSI_IRQ_VIDEO_DONE));
++    }
++
++    const uint32_t pa32 = static_cast<uint32_t>(st->dmaPa);
++    for (int i = 1; i >= 0; --i) {
++        const uintptr_t va = st->dsi[i].va;
++        if (rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_STATUS0)) & SHENG_DSI_STATUS0_VID_BUSY) {
++            wr32(va, sheng_dsi_reg_off(kDsiXmlDmaScheduleCtrl),
++                 kDsiDmaScheduleEnable | kShengDmaScheduleLine);
++        }
++        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_BASE), pa32);
++        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_LEN), bytes);
++        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_TRIG_DMA), 1u);
++    }
++
++    bool done[2] = {false, false};
++    for (unsigned poll = 0; poll < 200 && !(done[0] && done[1]); ++poll) {
++        for (unsigned i = 0; i < 2; ++i) {
++            if (done[i]) continue;
++            const uintptr_t va = st->dsi[i].va;
++            const uint32_t intr = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
++            if (intr & SHENG_DSI_IRQ_CMD_DMA_DONE) {
++                wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL),
++                     sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE));
++                done[i] = true;
++            }
++        }
++        if (done[0] && done[1]) break;
++        if (poll < 40) IODelay(50);
++        else IOSleep(1);
++    }
++
++    for (unsigned i = 0; i < 2; ++i) {
++        const uintptr_t va = st->dsi[i].va;
++        wr32(va, sheng_dsi_reg_off(kDsiXmlDmaScheduleCtrl), 0u);
++        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), savedCtrl[i]);
++        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL), savedDmaCtl[i]);
++    }
++
++    const uint64_t us = elapsedUs(t0);
++    st->audit.last_dcs_us = us > 0xffffffffu ? 0xffffffffu : static_cast<uint32_t>(us);
++    if (done[0] && done[1]) {
++        ++st->audit.dcs_tx_ok;
++        return true;
++    }
++    ++st->audit.dcs_tx_fail;
++    st->audit.last_err = -0x200;
++    IOLog("sheng panel frc: DCS timeout (dsi0=%u dsi1=%u %llu us)\n",
++          done[0] ? 1u : 0u, done[1] ? 1u : 0u, us);
++    return false;
++}
++
+ // One 4-byte MIPI DCS short write (0 params).
+ bool sendDualDsiDcsShort(StandbyState *st, uint8_t dcsCmd, bool inVideoMode) {
+     const uint32_t word = sheng_dsi_pack_dcs_short_u32(0u, dcsCmd, 0, 0u, 1);
+@@ -927,6 +1019,51 @@ bool standbyWaitAwakeSlow() {
+ }
+ } // namespace
+ 
++static int panelFrcSendSequence(const uint8_t (*cmds)[2], unsigned count) {
++    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
++    if (!st || !st->lock || !st->dmaBuf || !st->dmaPa) return -1;
++    uint8_t packets[64];
++    size_t used = 0u;
++    for (unsigned i = 0u; i < count; ++i) {
++        const uint8_t payload[2] = {cmds[i][0], cmds[i][1]};
++        const size_t n = sheng_dsi_pack_packet(0u, SHENG_MIPI_DSI_DCS_LONG_WRITE, payload, 2u,
++                                               i + 1u == count, packets + used, sizeof packets - used);
++        if (!n) return -2;
++        used += n;
++    }
++    IOLockLock(st->lock);
++    const bool ready = !st->clocksGated && !st->inSystemSleep &&
++        (st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED);
++    const bool sent = ready && sendDualDsiVideoDcsLongBatch(st, packets, static_cast<uint32_t>(used));
++    IOLockUnlock(st->lock);
++    return sent ? 0 : -3;
++}
++
++// Linux nt36532e_seamless_mode_pre_kickoff(): a 60 Hz source moving to a different
++// frame-rate group first sends page 0x10, FB=0x01 and B2=0x80, then waits for the
++// next active frame before the DPU/DSI timing switch.
++extern "C" int sheng_display_standby_panel_frc_pre(uint32_t oldHz, uint32_t newHz) {
++    if (oldHz != 60u || newHz == 120u) return 0;
++    static const uint8_t cmds[3][2] = {{0xffu, 0x10u}, {0xfbu, 0x01u}, {0xb2u, 0x80u}};
++    return panelFrcSendSequence(cmds, 3u);
++}
++
++// Linux nt36532e_seamless_mode_post_kickoff(): update the panel frame-rate controls
++// after the DPU/DSI timing switch. The values follow the refresh-rate group:
++// 60/120 use 0x91/0x40, 30/48/50/90 use 0x00/0x80, 144 uses 0x00/0x00.
++extern "C" int sheng_display_standby_panel_frc_post(uint32_t hz) {
++    uint8_t b2 = 0x00u, b3 = 0x00u;
++    if (hz == 60u || hz == 120u) {
++        b2 = 0x91u;
++        b3 = 0x40u;
++    } else if (hz == 30u || hz == 48u || hz == 50u || hz == 90u) {
++        b2 = 0x00u;
++        b3 = 0x80u;
++    }
++    uint8_t cmds[3][2] = {{0xffu, 0x10u}, {0xb2u, b2}, {0xb3u, b3}};
++    return panelFrcSendSequence(cmds, 3u);
++}
++
+ extern "C" void sheng_display_standby_probe(void) {
+     if (__atomic_load_n(&gState, __ATOMIC_ACQUIRE) != nullptr) return;
+     unsigned mode = 0, vblankEn = 0, dpLevel = 0;
+diff --git a/package/ShengDpu9Backend.cpp b/package/ShengDpu9Backend.cpp
+index 8dee49b..66e9863 100644
+--- a/package/ShengDpu9Backend.cpp
++++ b/package/ShengDpu9Backend.cpp
+@@ -45,12 +45,22 @@ uint32_t native_dpu9_video_stats[15];
+ // Successful presents: address flip, cursor, combined, full. Split-crop
+ // and refused fast hints are subsets, not additional frames.
+ uint32_t native_dpu9_motion_stats[7];
++uint32_t native_dpu9_refresh_diag[11];
+ bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
+ void native_adreno_scanout_released(void) __attribute__((weak_import));
+ bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
+ bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
+ bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));
+ void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
++#if defined(SHENG_DPU9_HOST_TEST)
++static int sheng_display_standby_panel_frc_pre(uint32_t, uint32_t) { return 0; }
++static int sheng_display_standby_panel_frc_post(uint32_t) { return 0; }
++static void sheng_touch_refresh_changed(void) {}
++#else
++int sheng_display_standby_panel_frc_pre(uint32_t oldHz, uint32_t newHz) __attribute__((weak_import));
++int sheng_display_standby_panel_frc_post(uint32_t hz) __attribute__((weak_import));
++void sheng_touch_refresh_changed(void) __attribute__((weak_import));
++#endif
+ }
+ 
+ #ifndef SHENG_DPU9_HOST_TEST
+@@ -161,7 +171,67 @@ constexpr unsigned kLmBlendStageEnd      = 11u; // exclusive (stages 0..10)
+ // INTF_1 (DSI0) & INTF_2 (DSI1) video-mode registers for frameCounter latch gate.
+ // On SM8550 DPU 9.0, INTF_TIMING_ENGINE_EN is offset 0x0000 (ShengDisplayStandby.h:49, ShengDp.cpp:1073).
+ constexpr uint32_t kIntfTimingEn         = 0x0000u;
++constexpr uint32_t kIntfHsyncCtl         = 0x0008u;
++constexpr uint32_t kIntfVsyncPeriod      = 0x000cu;
++constexpr uint32_t kIntfVsyncPulseWidth  = 0x0014u;
++constexpr uint32_t kIntfDisplayVStart    = 0x001cu;
++constexpr uint32_t kIntfDisplayVEnd      = 0x0024u;
+ constexpr uint32_t kIntfFrameCount       = 0x00acu;
++constexpr uint32_t kIntfProgFetchStart   = 0x0170u;
++constexpr uint32_t kIntfLineCount        = 0x00b0u;
++constexpr uint32_t kCtlIntfFlush         = 0x0110u;
++constexpr uint32_t kCtlFlushIntfSummary  = 1u << 31;
++
++// SM8550 DSI 6G v2.7 physical offsets (msm dsi.xml + DSI_6G_REG_SHIFT=4).
++constexpr uint32_t kDsiActiveH           = 0x0024u;
++constexpr uint32_t kDsiActiveV           = 0x0028u;
++constexpr uint32_t kDsiTotal             = 0x002cu;
++constexpr uint32_t kDsiActiveHsync       = 0x0030u;
++constexpr uint32_t kDsiVsyncHpos         = 0x0034u;
++constexpr uint32_t kDsiVsyncVpos         = 0x0038u;
++constexpr uint32_t kDsiTimingFlush       = 0x01e4u;
++constexpr uint32_t kDsiTimingDb          = 0x01e8u;
++
++// The NT36532E modes share one compressed link pixel clock (about 198.4 MHz), so
++// switching rates changes the compressed horizontal/vertical totals and DPU interface
++// timings; the DSI PHY PLL is left untouched. The totals follow Linux nt36532e:
++// 60/120 keep 752, 90/50/48/30 use the wider horizontal blanking (4038 -> 1003),
++// and 144 uses 627. Each frame-rate-control group gets its matching B2/B3 values.
++constexpr uint32_t kShengVbp             = 138u;
++constexpr uint32_t kShengVsyncWidth      = 2u;
++constexpr uint32_t kShengVblankLines     = kShengVsyncWidth + kShengVbp;
++constexpr uint32_t kRefreshFirstLine     = kShengVblankLines; // 140
++constexpr uint32_t kRefreshLastLine      = 1156u;             // first half of active 2032 lines
++struct RefreshMode { uint32_t hz, htotal, vtotal; };
++static constexpr RefreshMode kRefreshModes[] = {
++    {30u, 1003u, 6594u},
++    {48u, 1003u, 4121u},
++    {50u, 1003u, 3956u},
++    {60u, 752u, 4396u},
++    {90u, 1003u, 2198u},
++    {120u, 752u, 2198u},
++    {144u, 627u, 2198u},
++};
++static const RefreshMode *refreshModeForHz(uint32_t hz) {
++    for (unsigned i = 0u; i < sizeof(kRefreshModes) / sizeof(kRefreshModes[0]); ++i) {
++        if (kRefreshModes[i].hz == hz) return &kRefreshModes[i];
++    }
++    return nullptr;
++}
++static const RefreshMode *refreshModeForTiming(uint32_t htotal, uint32_t vtotal) {
++    for (unsigned i = 0u; i < sizeof(kRefreshModes) / sizeof(kRefreshModes[0]); ++i) {
++        if (kRefreshModes[i].htotal == htotal && kRefreshModes[i].vtotal == vtotal) {
++            return &kRefreshModes[i];
++        }
++    }
++    return nullptr;
++}
++static unsigned refreshFrcGroup(uint32_t hz) {
++    if (hz == 60u || hz == 120u) return 0u;
++    if (hz == 30u || hz == 48u || hz == 50u || hz == 90u) return 1u;
++    if (hz == 144u) return 2u;
++    return 3u;
++}
+ 
+ constexpr uint32_t kDpuFetchCfgReset     = 0x00000087u;
+ constexpr uint32_t kSsppDangerLutDefault = 0x0003ffffu;
+@@ -715,6 +785,15 @@ struct Dpu9State {
+     uint32_t vfpDcsCount = 0u;
+     uint32_t lastDsiSched = 0u;
+     uint32_t dma45Releases = 0u;
++    uint32_t refreshSwitches = 0u;
++    uint32_t refreshFailures = 0u;
++    uint32_t refreshLastErr = 0u;
++    uint32_t refreshLastHz = 0u;
++    uint32_t refreshLastPeriod = 0u;
++    uint32_t refreshLastDsiTotal = 0u;
++    uint32_t refreshFrcOk = 0u;
++    uint32_t refreshFrcFail = 0u;
++    uint32_t refreshFrcLastErr = 0u;
+ };
+ 
+ Dpu9State gDpu9;
+@@ -1924,7 +2003,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
+     // Preserve any unlatched stop/blank/present protection across restart: if hardware has
+     // now latched the prior mask, retire/promote it; otherwise keep pendingFlushMask and
+     // slot protection intact so present/poll cannot drop protection on a still-scanning buffer.
+-    st->refreshHz = (hz == 60u || hz == 90u || hz == 120u || hz == 144u) ? hz : kShengDefaultHz;
++    st->refreshHz = refreshModeForHz(hz) ? hz : kShengDefaultHz;
+     st->started = true;
+     st->hasLayout = false;
+     if (st->stopNeedsDetach) {
+@@ -2521,13 +2600,316 @@ static uint32_t dpu9ActiveScanoutKeys(void *ctx, native_dpu::SurfaceKey *outKeys
+     return n;
+ }
+ 
++static void refreshSpin() {
++#if defined(__aarch64__)
++    __asm__ volatile("yield" ::: "memory");
++#endif
++}
++
++static uint64_t refreshBudgetAbs(const Dpu9State &st, uint64_t ns) {
++    return st.io.nsToAbs ? st.io.nsToAbs(st.io.cookie, ns) : ns;
++}
++
++static bool refreshElapsed(const Dpu9State &st, uint64_t start, uint64_t budgetNs) {
++    if (!st.io.nowAbs) return false;
++    const uint64_t now = st.io.nowAbs(st.io.cookie);
++    const uint64_t budget = refreshBudgetAbs(st, budgetNs);
++    return now >= start && (now - start) >= budget;
++}
++
++static bool refreshWaitLineLocked(const Dpu9State &st) {
++    const uint64_t start = st.io.nowAbs ? st.io.nowAbs(st.io.cookie) : 0u;
++    for (unsigned spins = 0u; spins < 20000000u; ++spins) {
++        const uint32_t line = st.io.rdMdp(st.io.cookie, sm8550_dpu9::kIntf1Base + kIntfLineCount);
++        if (line >= kRefreshFirstLine && line <= kRefreshLastLine) return true;
++        if (refreshElapsed(st, start, 50000000ull)) return false;
++        refreshSpin();
++    }
++    return false;
++}
++
++static bool refreshWaitFrameEdgeLocked(const Dpu9State &st, uint64_t startFrame) {
++    const uint64_t start = st.io.nowAbs ? st.io.nowAbs(st.io.cookie) : 0u;
++    for (unsigned spins = 0u; spins < 20000000u; ++spins) {
++        const uint64_t pair = readFramePairLocked(st);
++        if (pair && pair != startFrame) return true;
++        if (refreshElapsed(st, start, 50000000ull)) return false;
++        refreshSpin();
++    }
++    return false;
++}
++
++static bool refreshDelayLocked(const Dpu9State &st, uint64_t ns) {
++    if (!st.io.nowAbs) return true;
++    const uint64_t start = st.io.nowAbs(st.io.cookie);
++    for (unsigned spins = 0u; spins < 20000000u; ++spins) {
++        if (refreshElapsed(st, start, ns)) return true;
++        refreshSpin();
++    }
++    return false;
++}
++
++static bool refreshWaitFlushClearLocked(const Dpu9State &st, uint32_t ctl, uint64_t budgetNs) {
++    const uint64_t start = st.io.nowAbs ? st.io.nowAbs(st.io.cookie) : 0u;
++    for (unsigned spins = 0u; spins < 20000000u; ++spins) {
++        if (!(st.io.rdMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlFlush) & kCtlFlushIntfSummary)) return true;
++        if (refreshElapsed(st, start, budgetNs)) return false;
++        refreshSpin();
++    }
++    return false;
++}
++
++// Video-mode refresh switch: the NT36532E modes share one compressed link clock, so
++// programming a new rate means changing the compressed htotal/vtotal in both DSI links
++// and the matching DPU INTF timing words. Staged in the first half of the active frame
++// and latched by CTL_INTF_FLUSH + CTL_FLUSH. The panel B2/B3 post command is sent by
++// dpu9SetRefreshRate right after this kickoff, while DSI timing DB is still enabled;
++// dpu9FinishRefreshLocked then waits for the latch and disables TIMING_DB_MODE.
++struct RefreshLatch {
++    bool pending;
++    uint64_t frame0;
++    uint32_t ctl;
++    unsigned links;
++    bool preCalled;
++    int preRc;
++};
++static uint32_t dpu9SwitchRefreshLocked(Dpu9State &st, const RefreshMode &target, uint32_t oldHz,
++                                        bool frcGroupChanged, RefreshLatch &latch) {
++    latch = {};
++    if (!st.io.rdMdp || !st.io.wrMdp || !st.io.rdDsi || !st.io.wrDsi) return 2u;
++    const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
++    const bool dual = st.topo.mixers >= 2u;
++    const unsigned links = dual ? 2u : 1u;
++
++    // Wait for any previous CTL flush to latch.
++    const uint64_t flushStart = st.io.nowAbs ? st.io.nowAbs(st.io.cookie) : 0u;
++    for (unsigned spins = 0u; spins < 20000000u; ++spins) {
++        if (st.io.rdMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlFlush) == 0u) break;
++        if (refreshElapsed(st, flushStart, 50000000ull)) return 4u;
++        refreshSpin();
++    }
++    if (st.io.rdMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlFlush) != 0u) return 4u;
++
++    const uint32_t base1 = sm8550_dpu9::kIntf1Base;
++    const uint32_t hsync = st.io.rdMdp(st.io.cookie, base1 + kIntfHsyncCtl);
++    const uint32_t currentHtotal = hsync >> 16;
++    const uint32_t period = st.io.rdMdp(st.io.cookie, base1 + kIntfVsyncPeriod);
++    if (!currentHtotal || !period || period % currentHtotal) return 5u;
++    const uint32_t currentVtotal = period / currentHtotal;
++    if (!refreshModeForTiming(currentHtotal, currentVtotal)) return 5u;
++    for (unsigned l = 0u; l < links; ++l) {
++        const uint32_t total = st.io.rdDsi(st.io.cookie, l, kDsiTotal);
++        if (((total & 0xffffu) + 1u) != currentHtotal || ((total >> 16) + 1u) != currentVtotal) return 5u;
++    }
++    if (dual) {
++        const uint32_t h2 = st.io.rdMdp(st.io.cookie, sm8550_dpu9::kIntf2Base + kIntfHsyncCtl) >> 16;
++        const uint32_t p2 = st.io.rdMdp(st.io.cookie, sm8550_dpu9::kIntf2Base + kIntfVsyncPeriod);
++        if (h2 != currentHtotal || p2 != period) return 5u;
++    }
++    if (currentHtotal == target.htotal && currentVtotal == target.vtotal) return 0u;
++
++    if (!refreshWaitLineLocked(st)) return 6u;
++    uint64_t frame0 = readFramePairLocked(st);
++
++    // Linux dpu_encoder_seamless_kickoff_pre(): wait for the active window,
++    // send the optional 60 Hz pre command, then wait one vblank/active window
++    // before arming the DSI/DPU timing update.
++    if (frcGroupChanged && oldHz == 60u && target.hz != 120u) {
++        latch.preCalled = true;
++        latch.preRc = -5;
++        if (&sheng_display_standby_panel_frc_pre) {
++            latch.preRc = sheng_display_standby_panel_frc_pre(oldHz, target.hz);
++        }
++        if (!refreshWaitFrameEdgeLocked(st, frame0)) return 7u;
++        if (!refreshWaitLineLocked(st)) return 6u;
++        frame0 = readFramePairLocked(st);
++    }
++
++    uint32_t dsiActiveH[2]{}, dsiActiveV[2]{}, dsiTotal[2]{}, dsiActiveHsync[2]{}, dsiVsyncHpos[2]{}, dsiVsyncVpos[2]{};
++    for (unsigned l = 0u; l < links; ++l) {
++        dsiActiveH[l] = st.io.rdDsi(st.io.cookie, l, kDsiActiveH);
++        dsiActiveV[l] = st.io.rdDsi(st.io.cookie, l, kDsiActiveV);
++        dsiTotal[l] = st.io.rdDsi(st.io.cookie, l, kDsiTotal);
++        dsiActiveHsync[l] = st.io.rdDsi(st.io.cookie, l, kDsiActiveHsync);
++        dsiVsyncHpos[l] = st.io.rdDsi(st.io.cookie, l, kDsiVsyncHpos);
++        dsiVsyncVpos[l] = st.io.rdDsi(st.io.cookie, l, kDsiVsyncVpos);
++        if (((dsiTotal[l] & 0xffffu) + 1u) != currentHtotal || ((dsiTotal[l] >> 16) + 1u) != currentVtotal) {
++            for (unsigned c = 0u; c < l; ++c) {
++                st.io.wrDsi(st.io.cookie, c, kDsiTimingFlush, 0u);
++                st.io.wrDsi(st.io.cookie, c, kDsiTimingDb, 0u);
++            }
++            return 5u;
++        }
++        st.io.wrDsi(st.io.cookie, l, kDsiTimingDb, 1u);
++        if (st.io.barrier) st.io.barrier(st.io.cookie);
++        st.io.wrDsi(st.io.cookie, l, kDsiActiveH, dsiActiveH[l]);
++        st.io.wrDsi(st.io.cookie, l, kDsiActiveV, dsiActiveV[l]);
++        st.io.wrDsi(st.io.cookie, l, kDsiTotal, ((target.vtotal - 1u) << 16) | (target.htotal - 1u));
++        st.io.wrDsi(st.io.cookie, l, kDsiActiveHsync, dsiActiveHsync[l]);
++        st.io.wrDsi(st.io.cookie, l, kDsiVsyncHpos, dsiVsyncHpos[l]);
++        st.io.wrDsi(st.io.cookie, l, kDsiVsyncVpos, dsiVsyncVpos[l]);
++        st.io.wrDsi(st.io.cookie, l, kDsiTimingFlush, 1u);
++    }
++
++    for (unsigned i = 0u; i < links; ++i) {
++        const uint32_t base = i ? sm8550_dpu9::kIntf2Base : sm8550_dpu9::kIntf1Base;
++        const uint32_t savedHsync = st.io.rdMdp(st.io.cookie, base + kIntfHsyncCtl);
++        const uint32_t savedPeriod = st.io.rdMdp(st.io.cookie, base + kIntfVsyncPeriod);
++        if ((savedHsync >> 16) != currentHtotal || savedPeriod != period) {
++            for (unsigned l = 0u; l < links; ++l) {
++                st.io.wrDsi(st.io.cookie, l, kDsiTimingFlush, 0u);
++                st.io.wrDsi(st.io.cookie, l, kDsiTimingDb, 0u);
++            }
++            return 5u;
++        }
++    }
++    const uint32_t vsyncPulse = kShengVsyncWidth * target.htotal;
++    const uint32_t displayVStart = kShengVblankLines * target.htotal;
++    const uint32_t displayVEnd = (kShengPanelHeight + kShengVblankLines) * target.htotal - 1u;
++    const uint32_t progFetchStart = (target.vtotal - 1u) * target.htotal + 1u;
++    for (unsigned i = 0u; i < links; ++i) {
++        const uint32_t base = i ? sm8550_dpu9::kIntf2Base : sm8550_dpu9::kIntf1Base;
++        const uint32_t savedHsync = st.io.rdMdp(st.io.cookie, base + kIntfHsyncCtl);
++        st.io.wrMdp(st.io.cookie, base + kIntfHsyncCtl, (target.htotal << 16) | (savedHsync & 0xffffu));
++        st.io.wrMdp(st.io.cookie, base + kIntfVsyncPeriod, target.vtotal * target.htotal);
++        st.io.wrMdp(st.io.cookie, base + kIntfVsyncPulseWidth, vsyncPulse);
++        st.io.wrMdp(st.io.cookie, base + kIntfDisplayVStart, displayVStart);
++        st.io.wrMdp(st.io.cookie, base + kIntfDisplayVEnd, displayVEnd);
++        st.io.wrMdp(st.io.cookie, base + kIntfProgFetchStart, progFetchStart);
++    }
++    if (st.io.barrier) st.io.barrier(st.io.cookie);
++    st.io.wrMdp(st.io.cookie, ctl + kCtlIntfFlush, dual ? ((1u << 1) | (1u << 2)) : (1u << 1));
++    st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlFlush, kCtlFlushIntfSummary);
++    if (st.io.barrier) st.io.barrier(st.io.cookie);
++    latch.pending = true;
++    latch.frame0 = frame0;
++    latch.ctl = ctl;
++    latch.links = links;
++    return 0u;
++}
++
++static uint32_t dpu9FinishRefreshLocked(Dpu9State &st, const RefreshLatch &latch) {
++    if (!latch.pending) return 0u;
++    bool ok = true;
++    // Linux complete_seamless_mode() runs strictly after wait_flush(); wait for
++    // the frame latch, apply the vendor 2 ms DFPS delay, then disable timing DB.
++    if (!refreshWaitFrameEdgeLocked(st, latch.frame0)) ok = false;
++    if (ok && !refreshWaitFlushClearLocked(st, latch.ctl, 50000000ull)) ok = false;
++    if (ok && !refreshDelayLocked(st, 2000000ull)) ok = false;
++    for (unsigned l = 0u; l < latch.links; ++l) {
++        st.io.wrDsi(st.io.cookie, l, kDsiTimingDb, 0u);
++    }
++    if (st.io.barrier) st.io.barrier(st.io.cookie);
++    if (!ok) return 7u;
++    st.refreshLastPeriod = st.io.rdMdp(st.io.cookie, sm8550_dpu9::kIntf1Base + kIntfVsyncPeriod);
++    st.refreshLastDsiTotal = st.io.rdDsi(st.io.cookie, 0u, kDsiTotal);
++    return 0u;
++}
++
+ static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
+     auto *st = static_cast<Dpu9State *>(ctx);
+     if (!st) return false;
+     hwLock();
+-    const bool ok = st->started && (hz == 60u || hz == 90u || hz == 120u || hz == 144u);
+-    if (ok) st->refreshHz = hz;
++    const RefreshMode *target = refreshModeForHz(hz);
++    const bool allowed = st->started && target != nullptr;
++    const uint32_t oldHz = st->refreshHz;
++    hwUnlock();
++    if (!allowed) {
++        hwLock();
++        ++st->refreshFailures;
++        st->refreshLastErr = 1u;
++        st->refreshLastHz = hz;
++        native_dpu9_refresh_diag[0] = st->refreshSwitches + st->refreshFailures;
++        native_dpu9_refresh_diag[1] = st->refreshSwitches;
++        native_dpu9_refresh_diag[2] = st->refreshFailures;
++        native_dpu9_refresh_diag[3] = st->refreshLastErr;
++        native_dpu9_refresh_diag[4] = st->refreshLastHz;
++        native_dpu9_refresh_diag[5] = st->refreshLastPeriod;
++        native_dpu9_refresh_diag[6] = st->refreshLastDsiTotal;
++        native_dpu9_refresh_diag[7] = st->refreshHz;
++        native_dpu9_refresh_diag[8] = st->refreshFrcOk;
++        native_dpu9_refresh_diag[9] = st->refreshFrcFail;
++        native_dpu9_refresh_diag[10] = st->refreshFrcLastErr;
++        hwUnlock();
++        return false;
++    }
++
++    const bool switching = hz != oldHz;
++    const bool frcGroupChanged = switching && refreshFrcGroup(oldHz) != refreshFrcGroup(hz);
++
++    hwLock();
++    bool ok = true;
++    uint32_t err = 0u;
++    RefreshLatch latch{};
++    int postRc = 0;
++    bool postCalled = false;
++    {
++        DpuMmioGuard mmio;
++        if (switching) {
++            if (!mmio.entered()) {
++                err = 2u;
++                ok = false;
++            } else {
++                err = dpu9SwitchRefreshLocked(*st, *target, oldHz, frcGroupChanged, latch);
++                ok = (err == 0u);
++            }
++        }
++        if (ok && frcGroupChanged) {
++            postCalled = true;
++            postRc = -5;
++            if (&sheng_display_standby_panel_frc_post) {
++                postRc = sheng_display_standby_panel_frc_post(hz);
++            }
++        }
++        if (ok && latch.pending) {
++            if (!mmio.entered()) {
++                err = 2u;
++                ok = false;
++            } else {
++                err = dpu9FinishRefreshLocked(*st, latch);
++                ok = (err == 0u);
++            }
++        }
++    }
++    const bool currentMatchesOld = st->refreshHz == oldHz;
++    if (ok) {
++        if (switching && currentMatchesOld) ++st->refreshSwitches;
++        st->refreshHz = hz;
++    } else {
++        ++st->refreshFailures;
++    }
++    st->refreshLastErr = ok ? 0u : (err ? err : 8u);
++    st->refreshLastHz = hz;
++    if (latch.preCalled) {
++        if (latch.preRc == 0) ++st->refreshFrcOk;
++        else {
++            ++st->refreshFrcFail;
++            st->refreshFrcLastErr = latch.preRc < 0 ? uint32_t(-latch.preRc) : uint32_t(latch.preRc);
++        }
++    }
++    if (postCalled) {
++        if (postRc == 0) ++st->refreshFrcOk;
++        else {
++            ++st->refreshFrcFail;
++            st->refreshFrcLastErr = postRc < 0 ? uint32_t(-postRc) : uint32_t(postRc);
++        }
++    }
++    native_dpu9_refresh_diag[0] = st->refreshSwitches + st->refreshFailures;
++    native_dpu9_refresh_diag[1] = st->refreshSwitches;
++    native_dpu9_refresh_diag[2] = st->refreshFailures;
++    native_dpu9_refresh_diag[3] = st->refreshLastErr;
++    native_dpu9_refresh_diag[4] = st->refreshLastHz;
++    native_dpu9_refresh_diag[5] = st->refreshLastPeriod;
++    native_dpu9_refresh_diag[6] = st->refreshLastDsiTotal;
++    native_dpu9_refresh_diag[7] = st->refreshHz;
++    native_dpu9_refresh_diag[8] = st->refreshFrcOk;
++    native_dpu9_refresh_diag[9] = st->refreshFrcFail;
++    native_dpu9_refresh_diag[10] = st->refreshFrcLastErr;
+     hwUnlock();
++
++    if (ok && switching && &sheng_touch_refresh_changed) {
++        sheng_touch_refresh_changed();
++    }
+     return ok;
+ }
+ 
+diff --git a/package/TouchProbe.cpp b/package/TouchProbe.cpp
+index 366b521..1957f73 100644
+--- a/package/TouchProbe.cpp
++++ b/package/TouchProbe.cpp
+@@ -550,7 +550,7 @@ bool configureClock(Session &s, unsigned hz) {
+ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+ extern "C" int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute__((weak_import));
+ extern "C" {volatile uint32_t native_touch_irq_stats[4];}   // [0] 0 not armed, 1 armed, 2 attach failed, [1] interrupts, [2] spurious, [3] attach status
+-enum : uint32_t { TouchFrameReady = 1, TouchDisplayWake = 2, TouchPowerChanged = 4, TouchLidChanged = 8 };
++enum : uint32_t { TouchFrameReady = 1, TouchDisplayWake = 2, TouchPowerChanged = 4, TouchLidChanged = 8, TouchRefreshChanged = 16 };
+ static uint32_t gTouchWork;
+ static int gTouchCharger = -1;
+ 
+@@ -711,6 +711,9 @@ extern "C" uint32_t native_touch_pin_level(void) {return gTouchPin ? gTouchPin[0
+ extern "C" void sheng_touch_post_display_wake(void) {
+     queueTouchWork(TouchDisplayWake);
+ }
++extern "C" void sheng_touch_refresh_changed(void) {
++    queueTouchWork(TouchRefreshChanged);
++}
+ static bool armTouchIrq(Session &s) {
+     gTouchPin = reinterpret_cast<volatile uint32_t *>(s.tlmmIrq.va);
+     uint32_t cfg = gTouchPin[0x8 / 4];
+@@ -962,7 +965,7 @@ static void touchThread(void *, wait_result_t) {
+                 else thread_block(THREAD_CONTINUE_NULL);
+             }
+             const uint32_t work = __atomic_exchange_n(&gTouchWork, 0u, __ATOMIC_ACQ_REL);
+-            if (work & TouchDisplayWake) {
++            if (work & (TouchDisplayWake | TouchRefreshChanged)) {
+                 native_touch_wake_diag[0] = native_touch_wake_diag[0] + 1;
+                 IOSleep(30);
+                 struct nvt_fw_info winfo = {};
+@@ -977,7 +980,12 @@ static void touchThread(void *, wait_result_t) {
+                 native_touch_wake_diag[5] = winfo.fw_ver;
+                 if (!touch_wake_scan_live(firmware, peeks, TOUCH_WAKE_PEEKS)) {
+                     native_touch_wake_diag[2] = native_touch_wake_diag[2] + 1;
+-                    native_touch_wake_diag[4] = static_cast<uint32_t>(restoreScan(true));
++                    int reloadRc = -1;
++                    for (unsigned attempt = 0; attempt < 2 && reloadRc; ++attempt) {
++                        if (attempt) IOSleep(50);
++                        reloadRc = restoreScan(true);
++                    }
++                    native_touch_wake_diag[4] = static_cast<uint32_t>(reloadRc);
+                     // A reload can leave a stale TLMM latch behind.
+                     if (gTouchPin) {
+                         gTouchPin[0xc / 4] = 0;
+@@ -985,6 +993,18 @@ static void touchThread(void *, wait_result_t) {
+                     }
+                 } else {
+                     native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;
++                    // A live controller can keep streaming after a refresh change with a shifted
++                    // raw baseline; rebuild the host reference so those frames are not read as a palm.
++                    if (work & TouchRefreshChanged) {
++                        if (hadContacts) {
++                            publish(0, kNoContacts);
++                            hadContacts = false;
++                            native_touch_contacts = 0;
++                        }
++                        nvt_touch_rebuild(s->core, NVT_REBUILD_KINDS);  // refresh rebuild: leave lid/heal counters untouched
++                        lastCounter = 0xffffffffu;
++                        touch_doze_contact(&doze, mach_absolute_time());
++                    }
+                 }
+                 // The interrupt is edge-triggered: a line that is already high gives no further edge, so read that frame now.
+                 if ((rd32(s->tlmmIrq.va, 4) & 1) != 0) queueTouchWork(TouchFrameReady);
+@@ -1001,7 +1021,7 @@ static void touchThread(void *, wait_result_t) {
+                 lastCounter = 0xffffffffu;
+                 touch_doze_contact(&doze, mach_absolute_time());
+             }
+-            if ((work & (TouchPowerChanged | TouchDisplayWake | TouchLidChanged)) ||
++            if ((work & (TouchPowerChanged | TouchDisplayWake | TouchLidChanged | TouchRefreshChanged)) ||
+                 lidAction == TouchLidLift || lidAction == TouchLidRebuild) syncModes();
+             if (!(work & TouchFrameReady)) continue;
+             native_touch_cost[0] = native_touch_cost[0] + 1;
+@@ -1157,7 +1177,7 @@ static void touchThread(void *, wait_result_t) {
+                 if ((++tick & 15) == 0) rows(*s);
+             } while (false);
+             if (busErrors >= 5 || badHeaders >= 20) {
+-                restoreScan(busErrors >= 5);
++                restoreScan(true);
+                 continue;
+             }
+             if (!highResponse || lidFeed.lifted) {
+diff --git a/package/tests/sheng_dpu9_backend_host.cpp b/package/tests/sheng_dpu9_backend_host.cpp
+index a34cf47..61219e1 100644
+--- a/package/tests/sheng_dpu9_backend_host.cpp
++++ b/package/tests/sheng_dpu9_backend_host.cpp
+@@ -105,6 +105,7 @@ struct MockRegs {
+     uint32_t deferredCancelCount = 0u;
+     uint64_t deferredSchedEpoch = 0u;
+     uint32_t deferredSchedDelayMs = 0u;
++    bool autoRefresh = false;
+ 
+     void hwLatchClear(uint32_t mask) {
+         mdp[kCtlFlushOff] &= ~mask;
+@@ -139,6 +140,13 @@ uint32_t mRdMdp(void *c, uint32_t o) {
+     assert(gHostMmioActive == 1u);
+     ++gHostMmioAccesses;
+     auto *m = static_cast<MockRegs *>(c);
++    if (m->autoRefresh) {
++        if (o == sm8550_dpu9::kIntf1Base + kIntfFrameCount ||
++            o == sm8550_dpu9::kIntf2Base + kIntfFrameCount) {
++            m->mdp[o] = (m->mdp[o] + 1u) & 0x7fffffffu;
++        }
++        if (o == kCtlFlushOff) m->mdp[o] = 0u;
++    }
+     // Keep the W1C write visible for assertions without reporting it as a new fault.
+     if (m->mdp[o] == kUbwcErrClearBit) {
+         for (unsigned p = 0; p < sm8550_dpu9::kPipeCount; ++p) {
+@@ -191,7 +199,11 @@ constexpr uint64_t kMockTicksPerNsDen = 1000ull;
+ uint64_t mNsToAbs(void *, uint64_t ns) {
+     return (ns * kMockTicksPerNsNum + (kMockTicksPerNsDen - 1ull)) / kMockTicksPerNsDen;
+ }
+-uint64_t mNow(void *c) { return mNsToAbs(c, static_cast<MockRegs *>(c)->nowNs); }
++uint64_t mNow(void *c) {
++    auto *m = static_cast<MockRegs *>(c);
++    if (m->autoRefresh) m->nowNs += 1000000ull;
++    return mNsToAbs(c, m->nowNs);
++}
+ uint32_t mHbb(void *c) { return static_cast<MockRegs *>(c)->hbb; }
+ void     mBar(void *c) { ++static_cast<MockRegs *>(c)->barriers; }
+ void     mSleepMs(void *c, uint32_t ms) {
+@@ -904,7 +916,18 @@ int main() {
+ 
+     // 6. Refresh rate, VFP-scheduled DCS, and querySurfaceFences delegation.
+     assert(ops->querySurfaceFences == nullptr);
++    const uint32_t currentHtotal = 752u, currentVtotal = 2198u;
++    for (uint32_t base : {sm8550_dpu9::kIntf1Base, sm8550_dpu9::kIntf2Base}) {
++        mock.mdp[base + kIntfHsyncCtl] = currentHtotal << 16;
++        mock.mdp[base + kIntfVsyncPeriod] = currentHtotal * currentVtotal;
++    }
++    for (unsigned i = 0u; i < 2u; ++i) {
++        mock.dsi[i][kDsiTotal] = ((currentVtotal - 1u) << 16) | (currentHtotal - 1u);
++    }
++    mock.mdp[sm8550_dpu9::kIntf1Base + kIntfLineCount] = kRefreshFirstLine;
++    mock.autoRefresh = true;
+     assert(ops->setRefreshRate(ops->context, 144u) && ops->getRefreshRate(ops->context) == 144u);
++    mock.autoRefresh = false;
+     assert(!ops->setRefreshRate(ops->context, 75u));
+     const uint8_t dcs[2] = {0x51u, 0xffu};
+     assert(ops->scheduleVfpDcs(ops->context, dcs, sizeof(dcs), 0u));
+diff --git a/scripts/build-display-override.py b/scripts/build-display-override.py
+new file mode 100755
+index 0000000..89e8ea3
+--- /dev/null
++++ b/scripts/build-display-override.py
+@@ -0,0 +1,38 @@
++#!/usr/bin/env python3
++"""Stage the sheng built-in panel display override for the macOS Data addon."""
++import argparse
++import json
++import plistlib
++import struct
++from pathlib import Path
++
++VENDOR_ID = 0x610       # SkyLight's DisplayVendorID-610 directory for the built-in panel
++PRODUCT_ID = 0x8550     # matches NativeLegacyDisplay EDID/ProductAttributes
++LOGICAL_SIZES = (
++    (1696, 1131),
++    (1524, 1016),
++    (1354, 903),
++    (1184, 790),
++    (1016, 678),
++)
++
++parser = argparse.ArgumentParser(description=__doc__)
++parser.add_argument('output', type=Path, help='runtime addon tool output directory')
++args = parser.parse_args()
++out = args.output.resolve()
++out.mkdir(parents=True, exist_ok=True)
++override = out / 'DisplayVendorID-610'
++override.mkdir(exist_ok=True)
++(override / 'DisplayProductID-8550').write_bytes(plistlib.dumps({
++    'DisplayVendorID': VENDOR_ID,
++    'DisplayProductID': PRODUCT_ID,
++    'DisplayProductName': 'Color LCD',
++    'IOGFlags': 4,
++    'scale-resolutions': [struct.pack('>II', 2 * w, 2 * h) for w, h in LOGICAL_SIZES],
++}, fmt=plistlib.FMT_XML))
++(out / 'report.json').write_text(json.dumps({
++    'directories': {
++        'Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610': 'DisplayVendorID-610',
++    },
++}, indent=2) + '\n')
++print('Staged sheng display override: ' + str(override / 'DisplayProductID-8550'))
+diff --git a/patches/xnu-12377/series b/patches/xnu-12377/series
+index 9b36a8e..8fcfac4 100644
+--- a/patches/xnu-12377/series
++++ b/patches/xnu-12377/series
+@@ -26,3 +26,4 @@ sheng-platform-sleep.patch
+ sheng-psci-idle.patch
+ sheng-cpu-sched-ccidx.patch
+ sheng-tmp-dyld-initial-page-workaround.patch
++sheng-arm64-tlbirange.patch

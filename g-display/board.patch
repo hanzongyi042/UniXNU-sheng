@@ -1,0 +1,94 @@
+--- a/package/ShengDisplayStandby.cpp
++++ b/package/ShengDisplayStandby.cpp
+@@ -452,6 +452,7 @@
+                 if (!on) rbOk = false;
+             }
+             if (rbOk) __atomic_store_n(&gClocksGating, 0u, __ATOMIC_SEQ_CST);
++            else st->clocksGated = true;
+             return false;
+         }
+         ++gatedCount;
+@@ -464,6 +465,13 @@
+ bool ungateDispCcClocks(StandbyState *st) {
+     if (!st->clocksGated) return true;
+     const uintptr_t cc = st->dispCc.va;
++    const uint32_t gdsc = rd32(cc, SHENG_DISP_CC_MDSS_GDSC);
++    const uint32_t ahb = rd32(cc, SHENG_DISP_CC_AHB_CBCR);
++    if (!sheng_disp_mmio_clocks_ready(gdsc, ahb)) {
++        ++st->audit.clk_fail;
++        st->audit.last_err = -0x4ff;
++        return false;
++    }
+     bool allOk = true;
+     unsigned ungatedCount = 0;
+     for (unsigned step = 0; step < SHENG_DISP_CC_GATE_COUNT; ++step) {
+@@ -484,11 +492,21 @@
+             ++ungatedCount;
+         }
+     }
+-    st->clocksGated = false;
++    st->clocksGated = !allOk;
+     if (allOk) __atomic_store_n(&gClocksGating, 0u, __ATOMIC_SEQ_CST);
+     st->audit.clk_ungates += ungatedCount;
+     return allOk;
+ }
++
++// Pin the existing clock-gate reader count through interrupt register access.
++// Early returns and error exits release it as well.
++struct ShengIrqReader {
++    const bool held;
++    ShengIrqReader() : held(mmioEnter()) {}
++    ShengIrqReader(const ShengIrqReader &) = delete;
++    ShengIrqReader &operator=(const ShengIrqReader &) = delete;
++    ~ShengIrqReader() { if (held) mmioExit(); }
++};
+ 
+ void mdssVblankIrq(void *ctx) {
+     StandbyState *st = static_cast<StandbyState *>(ctx);
+@@ -500,6 +518,8 @@
+     const bool extOn = __atomic_load_n(&st->extVblankWanted, __ATOMIC_ACQUIRE) != 0u;
+     if (intSusp && !extOn) return;
+ 
++    ShengIrqReader irqReader;
++    if (!irqReader.held) return;
+     const uint32_t mdssSt = rd32(st->mdss.va, SHENG_DISP_MDSS_HW_INTR_STATUS);
+     if ((mdssSt & SHENG_DISP_MDSS_INTR_MDP) == 0u) {
+         if (__atomic_fetch_add(&st->vblankSpurious, 1u, __ATOMIC_RELAXED) > 50000u) {
+@@ -551,6 +571,8 @@
+ void vblankApplyHw(StandbyState *st, bool enable) {
+     if (!st || !st->vblankEnabled || !st->mdp.va) return;
+     if (__atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
++    ShengIrqReader irqReader;
++    if (!irqReader.held) return;
+     const uint32_t cur = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN);
+     if (enable) {
+         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+@@ -688,9 +710,7 @@
+     bool ok = true;
+ 
+     // 1. Stage 1D wake: ungate DISP_CC branch clocks in reverse order if gated.
+-    if (!ungateDispCcClocks(st)) {
+-        ok = false;
+-    }
++    if (!ungateDispCcClocks(st)) return false;
+ 
+     // 2. Restore DSI clock/DMA/lane config and enable LP command mode (VID_MODE_EN=0).
+     setupDsiLpCmd(st);
+@@ -865,7 +885,7 @@
+             const bool ok = executeExitStandby(st, actionFinalRestore);
+             IOLockLock(st->lock);
+             const struct sheng_disp_exit_result er = sheng_disp_standby_after_exit(
+-                action, ok ? 1 : 0, sheng_panel_power_needs_init(), st->audit.consec_timeouts);
++                action, ok ? 1 : 0, (sheng_panel_power_needs_init() || st->clocksGated) ? 1 : 0, st->audit.consec_timeouts);
+             st->audit.consec_timeouts = er.next_consec_timeouts;
+             st->state = er.next_state;
+             if (er.clear_wait_needed) {
+@@ -1189,6 +1209,8 @@
+     const uint32_t bits = SHENG_DISP_MDP_IRQ_INTF0_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN;
+     __atomic_store_n(&st->extVblankWanted, on ? 1u : 0u, __ATOMIC_RELEASE);
+     if (st->clocksGated || __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
++    ShengIrqReader irqReader;
++    if (!irqReader.held) return;
+     const uint32_t cur = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN);
+     if (on) {
+         __atomic_store_n(&st->extUnderrunCount, 0u, __ATOMIC_RELAXED);

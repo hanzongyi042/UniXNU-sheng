@@ -1,0 +1,816 @@
+name: sheng-g-display
+run-name: "Sheng G display and TLBI trial · 12 GB · 16K · queue ${{ inputs.queue_attempt || '1' }}/4"
+
+on:
+  push:
+    branches:
+      - ci/sheng-white-g-20270102
+    paths:
+      - .github/workflows/sheng-g-display.yml
+      - g-display/**
+  workflow_dispatch:
+    inputs:
+      queue_attempt:
+        description: "Hosted runner capacity retry round (1-4)"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build
+    if: >-
+      github.repository == 'hanzongyi042/UniXNU-sheng' &&
+      !github.event.repository.private &&
+      github.ref == 'refs/heads/ci/sheng-white-g-20270102' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' &&
+      (inputs.queue_attempt == '1' || inputs.queue_attempt == '2' ||
+      inputs.queue_attempt == '3' || inputs.queue_attempt == '4')))
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - name: Prepare an ephemeral build key
+        id: pm
+        run: |
+          set -euo pipefail
+          umask 077
+          P="$RUNNER_TEMP/pm"
+          mkdir -p "$P/private"
+          chmod 700 "$P" "$P/private"
+          export P
+          for py in python3.13 python3.12 python3.14 python3.11 python3; do
+            if command -v "$py" >/dev/null && "$py" -c 'import sys; sys.exit(0 if (3,10)<=sys.version_info[:2]<=(3,14) else 1)'; then
+              "$py" -m venv "$P/venv"
+              break
+            fi
+          done
+          cat > "$P/require.txt" <<'REQ'
+          PyNaCl==1.6.2 --hash=sha256:c949ea47e4206af7c8f604b8278093b674f7c79ed0d4719cc836902bf4517465 --hash=sha256:622d7b07cc5c02c666795792931b50c91f3ce3c2649762efb1ef0d5684c81594
+          cffi==2.0.0 --hash=sha256:f73b96c41e3b2adedc34a7356e64c8eb96e03a3782b535e043a986276ce12a49 --hash=sha256:2de9a304e27f7596cd03d16f1b7c72219bd944e99cc52b84d0145aefb07cbd3c --hash=sha256:8eca2a813c1cb7ad4fb74d368c2ffbbb4789d377ee5bb8df98373c2cc0dee76c --hash=sha256:45d5e886156860dc35862657e1494b9bae8dfa63bf56796f2fb56e1679fc0bca --hash=sha256:c654de545946e0db659b3400168c9ad31b5d29593291482c43e3564effbcee13 --hash=sha256:7a66c7204d8869299919db4d5069a82f1561581af12b11b3c9f48c584eb8743d
+          pycparser==2.23 --hash=sha256:e5c6e8d3fbad53479cab09ac03729e0a9faf2bee3db8208a550daf5af81a5934
+          REQ
+          "$P/venv/bin/python" -I -m pip install --no-cache-dir --only-binary=:all: --require-hashes --disable-pip-version-check -r "$P/require.txt"
+          "$P/venv/bin/python" -I - <<'PY'
+          import os
+          from pathlib import Path
+          from nacl.public import PrivateKey
+          root = Path(os.environ['P'])
+          sk = PrivateKey.generate()
+          (root/'private/runner.sk').write_bytes(bytes(sk))
+          pk = bytes(sk.public_key).hex()
+          (root/'runner.pub').write_text(pk+'\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('pk='+pk+'\n')
+          PY
+
+      - name: Publish only the temporary public key
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pm-key-${{ github.run_attempt }}-${{ steps.pm.outputs.pk }}
+          path: ${{ runner.temp }}/pm/runner.pub
+          if-no-files-found: error
+          retention-days: 1
+      - name: checkout device
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: f2fb2f282437f0b2a0429e8857b07e20892c94a9
+          path: device
+          submodules: recursive
+          persist-credentials: false
+
+      - name: checkout UniXNU
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+
+      - name: checkout NativeMetal
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ad9c3c73d621cbc8bb000a9ad49753fbf02b0c12
+          path: NativeMetal
+          submodules: false
+          persist-credentials: false
+
+      - name: checkout uefi-sheng
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+          persist-credentials: false
+
+      - name: pin ArmCpu PR 19
+        env:
+          ARMCPU_SHA: 2194370f7eec23847ae079b209cede4ebee54a4b
+        run: |
+          set -euo pipefail
+          git -C UniXNU/drivers/ArmCpu fetch --no-tags --depth=1 origin refs/pull/19/head
+          fetched="$(git -C UniXNU/drivers/ArmCpu rev-parse --verify 'FETCH_HEAD^{commit}')"
+          if [ "$fetched" != "$ARMCPU_SHA" ]; then
+            echo "ArmCpu FETCH_HEAD mismatch: expected $ARMCPU_SHA, got $fetched" >&2
+            exit 1
+          fi
+          git -C UniXNU/drivers/ArmCpu checkout --detach "$ARMCPU_SHA"
+          git -C UniXNU add -- drivers/ArmCpu
+          head_sha="$(git -C UniXNU/drivers/ArmCpu rev-parse --verify HEAD)"
+          gitlink="$(git -C UniXNU ls-files --stage -- drivers/ArmCpu | awk '{print $1, $2}')"
+          if [ "$head_sha" != "$ARMCPU_SHA" ] || [ "$gitlink" != "160000 $ARMCPU_SHA" ]; then
+            echo "ArmCpu checkout verification failed: HEAD=$head_sha index=$gitlink" >&2
+            exit 1
+          fi
+
+      - name: Checkout the G integration rules
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: overlay
+          persist-credentials: false
+          sparse-checkout: g-display
+
+      - name: Pin WLAN, USB and UFS driver revisions
+        run: |
+          set -euo pipefail
+          pin() {
+            local driver="$1" num="$2" target="$3" base="$4" path="device/drivers/$1"
+            test "$(git -C "$path" rev-parse HEAD)" = "$base"
+            git -C "$path" fetch --quiet --no-tags --depth=1 origin "refs/pull/$num/head"
+            test "$(git -C "$path" rev-parse FETCH_HEAD)" = "$target"
+            git -C "$path" checkout --quiet --detach "$target"
+            git -C device add -- "drivers/$driver"
+            test "$(git -C device ls-files -s "drivers/$driver" | awk '{print $1,$2}')" = "160000 $target"
+          }
+          pin Ath12kWifi 35 6f50d56d20afcd9be2131b50516474ac4fc042e1 247804bdb864f8ac7c7f3f105ed00954ebaae171
+          pin QcomDwc3 9 8c427270bb09c2b89963d4041ccb5a8dd177f003 61dec8a73bf578217fca406339cb4948a5466fa8
+          pin ShengUfs 32 f8c9f3758cbe7a3f85aac1d0f7ff1a312f4c8ca6 d9cdb02ce0f9a601224612cbbc791dc71c101801
+          python3 overlay/g-display/adapt.py device
+          test "$(git -C NativeMetal rev-parse HEAD)" = "ad9c3c73d621cbc8bb000a9ad49753fbf02b0c12"
+          git -C UniXNU/drivers/NativeMetal fetch --no-tags -q --depth=1 "$PWD/NativeMetal" HEAD
+          test "$(git -C UniXNU/drivers/NativeMetal rev-parse FETCH_HEAD)" = "ad9c3c73d621cbc8bb000a9ad49753fbf02b0c12"
+          git -C UniXNU/drivers/NativeMetal checkout -q --detach ad9c3c73d621cbc8bb000a9ad49753fbf02b0c12
+          git -C UniXNU add -- drivers/NativeMetal
+          python3 -B overlay/g-display/g.py device UniXNU UniXNU/drivers/GopFramebuffer
+          git -C UniXNU diff --check
+          git -C device diff --check
+
+      - name: Verify the sheng SoC timing kit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/UniXNU-sm8550-common
+          ref: e595ea04228e89752c1081a75bdcdbc513c473d9
+          path: UniXNU-sm8550-common
+          persist-credentials: false
+
+      - name: Check panel, power manager and lid sleep on the host
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 scripts/check-sheng-sleep-host.py
+          python3 scripts/check-qcom-pmgr-host.py
+          python3 scripts/check-panel-power-host.py
+          python3 scripts/check-display-standby-host.py
+          python3 scripts/check-backlight-curve-host.py
+          python3 -B - <<'PY'
+          import sys, pathlib, os
+          sys.path.insert(0,'scripts')
+          import sheng_dpu9_frontend as gp
+          from pathlib import Path
+          dest=Path(os.environ['RUNNER_TEMP'])/'display-abi'
+          gp.stage_frontend(Path('../UniXNU/drivers/GopFramebuffer'),Path('package/display'),dest)
+          PY
+          python3 scripts/check-dpu9-backend-host.py --gop "$RUNNER_TEMP/display-abi" --kit ../UniXNU-sm8550-common/kits/Sm8550Platform
+
+      - name: select Xcode
+        run: |
+          set -euo pipefail
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "runner architecture $(uname -m) is not arm64" >&2
+            exit 1
+          fi
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          SDK_VERSION="$(DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iphoneos SDK: $SDK_VERSION"
+          [ -n "$SDK_VERSION" ]
+          AVAIL_KB="$(df -Pk . | awk 'NR == 2 {print $4}')"
+          echo "free disk space: $((AVAIL_KB / 1048576)) GiB"
+
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Receive authenticated installation inputs
+        timeout-minutes: 46
+        run: |
+          set -euo pipefail
+          umask 077
+          P="$RUNNER_TEMP/pm"
+          REF="refs/heads/ci/g-input-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          REMOTE="https://github.com/$GITHUB_REPOSITORY.git"
+          git init -q "$P/inbox"
+          for ((i=0; i<120; i++)); do
+            if git -C "$P/inbox" fetch -q --no-tags --depth=1 "$REMOTE" "$REF" 2>/dev/null; then
+              break
+            fi
+            sleep 20
+          done
+          git -C "$P/inbox" rev-parse --verify --quiet 'FETCH_HEAD^{commit}' > /dev/null || { echo 'No authenticated input was provided in time'; exit 1; }
+          "$P/venv/bin/python" -I - <<'PY'
+          import os, hashlib, json, re, subprocess, uuid, zlib
+          from pathlib import Path
+          from nacl.public import PrivateKey, PublicKey, Box
+          root = Path(os.environ['RUNNER_TEMP'])/'pm'
+          private = root/'private'
+          def git(*a):
+              return subprocess.check_output(['git','-C',str(root/'inbox'),*a])
+          names = git('ls-tree','-r','--name-only','FETCH_HEAD','--','pieces/').decode().splitlines()
+          if not 1 <= len(names) <= 100 or names != [f'pieces/{i:03d}.box' for i in range(len(names))]:
+              raise SystemExit('Invalid encrypted input list')
+          data = bytearray()
+          for n in names:
+              obj='FETCH_HEAD:'+n
+              if not 0 < int(git('cat-file','-s',obj)) <= 24*1024*1024 - len(data):
+                  raise SystemExit('Invalid encrypted input length')
+              data.extend(git('cat-file','blob',obj))
+          session = os.environ['GITHUB_RUN_ID']+'-'+os.environ['GITHUB_RUN_ATTEMPT']
+          box = Box(PrivateKey((private/'runner.sk').read_bytes()), PublicKey(bytes.fromhex('20142b6e8b11b4a3b4357d40c9f0ba88d839c1bae4a0c7c6ef0b838dbd4ad50a')))
+          clear = box.decrypt(bytes(data))
+          header, packed = clear.split(b'\n', 1)
+          meta = json.loads(header)
+          if meta['type']!='pm-in-1' or meta['session']!=session or meta['commit']!=os.environ['GITHUB_SHA']:
+              raise SystemExit('Wrong build session')
+          if not re.fullmatch('[0-9a-f]{8}', meta['platform']) or int(meta['platform'],16)==0:
+              raise SystemExit('Invalid platform input')
+          raw = zlib.decompress(packed)
+          if not 0 < len(raw) <= 64*1024*1024 or hashlib.sha256(raw).hexdigest()!=meta['digest']:
+              raise SystemExit('Invalid template integrity')
+          if str(uuid.UUID(meta['volume'])).upper()!=meta['volume']:
+              raise SystemExit('Invalid volume identifier')
+          (private/'data.dbr').write_bytes(raw)
+          (private/'platform').write_text(meta['platform']+'\n')
+          (private/'expected').write_bytes(header)
+          print('::add-mask::'+meta['platform'])
+          print('::add-mask::'+meta['volume'])
+          print('::add-mask::'+meta['volume'].lower())
+          print('::add-mask::'+meta['digest'])
+          print('Authenticated template received')
+          PY
+
+      - name: Package the 12 GB boot with the preserved template
+        working-directory: device
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          P="$RUNNER_TEMP/pm/private"
+          test -s "$P/data.dbr"
+          IFS= read -r UNIXNU_UNIQUE_CHIP_ID < "$P/platform"
+          export UNIXNU_UNIQUE_CHIP_ID
+          test -n "$UNIXNU_UNIQUE_CHIP_ID"
+          if ! scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --data-ramdisk "$P/data.dbr" >"$P/build.log" 2>&1; then
+            python3 -I - <<'PY'
+          from pathlib import Path
+          import os
+          log=(Path(os.environ['RUNNER_TEMP'])/'pm/private/build.log').read_text(errors='replace').lower()
+          classes=('no space left','xcode','invalid argument','unrecognized arguments','not found','linker command failed','data seed','timed out','http error','checksum','mismatch','failed to connect','traceback')
+          print('Packaging failed. Log categories:', ', '.join(t for t in classes if t in log[-6000:]) or 'unspecified')
+          PY
+            exit 1
+          fi
+
+      - name: verify outputs
+        env:
+          WORK_DIR: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+          EXPECTED_ARMCPU: 2194370f7eec23847ae079b209cede4ebee54a4b
+          EXPECTED_DEVICE: f2fb2f282437f0b2a0429e8857b07e20892c94a9
+          EXPECTED_PACKAGE_MAIN: "114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197"
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+
+          work = pathlib.Path(os.environ["WORK_DIR"])
+          artifacts = ["boot/boot-12gb.img", "kernel/kernel.macho", "payload/payload.img"]
+          evidence = []
+          for rel in artifacts:
+              path = work / rel
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise SystemExit(f"missing or empty output: {path}")
+              digest = hashlib.sha256()
+              with path.open("rb") as handle:
+                  for chunk in iter(lambda: handle.read(1048576), b""):
+                      digest.update(chunk)
+              evidence.append((rel, path.stat().st_size, digest.hexdigest()))
+
+          manifest_path = work / "package.manifest.json"
+          if not manifest_path.is_file():
+              raise SystemExit(f"missing manifest: {manifest_path}")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          revisions = manifest.get("revisions")
+          if not isinstance(revisions, dict):
+              raise SystemExit("package.manifest.json: revisions is not an object")
+          expected = {
+              "driver:ArmCpu": os.environ["EXPECTED_ARMCPU"],
+              "driver:GopFramebuffer": "9c23b508716d5aef18e2cbc319fcb7c8c1e00444",
+              "package:device": os.environ["EXPECTED_DEVICE"],
+          }
+          expected["driver:Ath12kWifi"] = "6f50d56d20afcd9be2131b50516474ac4fc042e1"
+          expected["driver:QcomDwc3"] = "8c427270bb09c2b89963d4041ccb5a8dd177f003"
+          expected["driver:ShengUfs"] = "f8c9f3758cbe7a3f85aac1d0f7ff1a312f4c8ca6"
+          for key, want in expected.items():
+              got = revisions.get(key)
+              if not isinstance(got, str) or got != want:
+                  raise SystemExit(f"package.manifest.json: revisions[{key}]={got!r}, expected {want!r}")
+          pinned_main = os.environ["EXPECTED_PACKAGE_MAIN"]
+          main_rev = revisions.get("package:main")
+          if not isinstance(main_rev, str) or main_rev != pinned_main:
+              raise SystemExit(f"package.manifest.json: revisions[package:main]={main_rev!r}, expected pinned version {pinned_main!r}")
+
+          import re
+
+          if manifest.get("configuration") != "sheng_macos_defconfig":
+              raise SystemExit("manifest.configuration")
+          if manifest.get("os_profile") != "macos-27.3-26C5035r":
+              raise SystemExit("manifest.os_profile")
+
+          native_metal_rev = revisions.get("driver:NativeMetal")
+          if not isinstance(native_metal_rev, str) or native_metal_rev != "ad9c3c73d621cbc8bb000a9ad49753fbf02b0c12":
+              raise SystemExit("revisions[driver:NativeMetal]")
+          qcom_iris_rev = revisions.get("driver:QcomIris")
+          if not isinstance(qcom_iris_rev, str) or qcom_iris_rev != "3944d594347d39c4723e6fb41ac37018483e13e5":
+              raise SystemExit("revisions[driver:QcomIris]")
+
+          outputs = manifest.get("outputs")
+          if not isinstance(outputs, dict):
+              raise SystemExit("manifest.outputs")
+          output_names = {
+              "boot/boot-12gb.img": "boot.img",
+              "kernel/kernel.macho": "kernel.macho",
+              "payload/payload.img": "payload.img",
+          }
+          for rel, size, sha in evidence:
+              output_name = output_names.get(rel)
+              if output_name is None:
+                  raise SystemExit("manifest.outputs")
+              entry = outputs.get(output_name)
+              if not isinstance(entry, dict):
+                  raise SystemExit(f"manifest.outputs.{output_name}")
+              recorded_bytes = entry.get("bytes")
+              if type(recorded_bytes) is not int or recorded_bytes != size:
+                  raise SystemExit(f"manifest.outputs.{output_name}.bytes")
+              recorded_sha = entry.get("sha256")
+              if not isinstance(recorded_sha, str) or recorded_sha != sha:
+                  raise SystemExit(f"manifest.outputs.{output_name}.sha256")
+
+          kernel_command_line = manifest.get("kernel_command_line")
+          if not isinstance(kernel_command_line, str):
+              raise SystemExit("manifest.kernel_command_line")
+          kernel_tokens = kernel_command_line.split()
+          if any(token == "data-reset" or token.startswith("data-reset=") for token in kernel_tokens):
+              raise SystemExit("manifest.kernel_command_line")
+          required_kernel_args = {
+              "aks-data-identity": "1",
+              "aks-keybag": "1",
+              "data-persist": "2",
+              "cpufreq": "4",
+              "vsync": "120",
+          }
+          for key, value in required_kernel_args.items():
+              wanted = key + "=" + value
+              if kernel_tokens.count(wanted) != 1:
+                  raise SystemExit("manifest.kernel_command_line")
+              if sum(1 for token in kernel_tokens if token == key or token.startswith(key + "=")) != 1:
+                  raise SystemExit("manifest.kernel_command_line")
+
+          if not manifest["patches"][-1].endswith('/sheng-arm64-tlbirange.patch'):
+              raise SystemExit("Missing range maintenance patch")
+          if kernel_tokens.count('gpu-addon=1') != 1:
+              raise SystemExit("Missing GPU addon")
+          runtime = manifest.get("runtime")
+          runtime_inputs = runtime.get("inputs") if isinstance(runtime, dict) else None
+          expected_data_ramdisk = runtime_inputs.get("data_ramdisk") if isinstance(runtime_inputs, dict) else None
+          try:
+              data_dbr_digest = hashlib.sha256()
+              with open(os.environ["RUNNER_TEMP"] + "/pm/private/data.dbr", "rb") as handle:
+                  for chunk in iter(lambda: handle.read(1048576), b""):
+                      data_dbr_digest.update(chunk)
+              actual_data_ramdisk = data_dbr_digest.hexdigest()
+          except Exception:
+              raise SystemExit("manifest.runtime.inputs.data_ramdisk") from None
+          if not isinstance(expected_data_ramdisk, str) or actual_data_ramdisk != expected_data_ramdisk:
+              raise SystemExit("manifest.runtime.inputs.data_ramdisk")
+          runtime_uuid = runtime.get("data_volume_uuid") if isinstance(runtime, dict) else None
+          if not isinstance(runtime_uuid, str) or re.fullmatch(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}", runtime_uuid) is None:
+              raise SystemExit("manifest.runtime.data_volume_uuid")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("### package outputs\n\n")
+              summary.write(f"- directory: `{work}`\n")
+              for rel, size, sha in evidence:
+                  summary.write(f"- `{rel}`: {size} bytes, sha256 `{sha}`\n")
+              summary.write(
+                  "- manifest revisions: "
+                  f"driver:ArmCpu={expected['driver:ArmCpu']}, "
+                  f"package:device={expected['package:device']}, "
+                  f"package:main={main_rev}\n"
+              )
+          PY
+
+      - name: Seal only the checked boot image and its manifest
+        env:
+          WORK_DIR: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+        run: |
+          set -euo pipefail
+          umask 077
+          "$RUNNER_TEMP/pm/venv/bin/python" -I - <<'PY'
+          from pathlib import Path
+          import hashlib, os, json
+          from nacl.public import Box, PrivateKey, PublicKey
+          p = Path(os.environ['RUNNER_TEMP'])/'pm'
+          priv = p/'private'
+          expected = json.loads((priv/'expected').read_bytes())
+          w = Path(os.environ['WORK_DIR'])
+          m = json.loads((w/'package.manifest.json').read_bytes())
+          if m['runtime']['data_volume_uuid']!=expected['volume'] or m['runtime']['inputs']['data_ramdisk']!=expected['digest']:
+              raise SystemExit('Installation identity mismatch')
+          boot=(w/'boot/boot-12gb.img').read_bytes()
+          if not boot.startswith(b'ANDROID!') or boot!= (w/'boot/boot.img').read_bytes() or hashlib.sha256(boot).hexdigest()!=m['outputs']['boot.img']['sha256']:
+              raise SystemExit('Boot verification failed')
+          msg = dict(type='pm-out-1',session=expected['session'],commit=os.environ['GITHUB_SHA'],manifest=m)
+          box = Box(PrivateKey((priv/'runner.sk').read_bytes()), PublicKey(bytes.fromhex('20142b6e8b11b4a3b4357d40c9f0ba88d839c1bae4a0c7c6ef0b838dbd4ad50a')))
+          enc=box.encrypt(json.dumps(msg,separators=(',',':')).encode()+b'\n'+boot)
+          if box.decrypt(bytes(enc)).split(b'\n',1)[1]!=boot:
+              raise SystemExit('Output encryption failed')
+          (p/'boot.box').write_bytes(bytes(enc))
+          PY
+
+      - name: Return encrypted boot only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pm-encrypted-boot-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pm/boot.box
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Seal private build diagnostics on failure
+        if: failure()
+        run: |
+          set -euo pipefail
+          P="$RUNNER_TEMP/pm"
+          if [ -s "$P/private/build.log" ] && [ -s "$P/private/runner.sk" ]; then
+            "$P/venv/bin/python" -I - <<'PY'
+          from pathlib import Path
+          import os, json
+          from nacl.public import Box, PrivateKey, PublicKey
+          root = Path(os.environ['RUNNER_TEMP'])/'pm'
+          private = root/'private'
+          box = Box(PrivateKey((private/'runner.sk').read_bytes()), PublicKey(bytes.fromhex('20142b6e8b11b4a3b4357d40c9f0ba88d839c1bae4a0c7c6ef0b838dbd4ad50a')))
+          with (private/'build.log').open('rb') as f:
+              f.seek(max(0, f.seek(0, 2) - 4*1024*1024))
+              log=f.read()
+          packet=json.dumps(dict(sha=os.environ['GITHUB_SHA'],run=os.environ['GITHUB_RUN_ID'],attempt=os.environ['GITHUB_RUN_ATTEMPT'])).encode()+b'\n'+log
+          (root/'diagnostic.box').write_bytes(bytes(box.encrypt(packet)))
+          PY
+          fi
+
+      - name: Return encrypted failure details if available
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: g-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pm/diagnostic.box
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 1
+
+      - name: Remove temporary key and inputs
+        if: always()
+        run: |
+          python3 -I - <<'PY'
+          from pathlib import Path
+          import os
+          folder = Path(os.environ['RUNNER_TEMP'])/'pm/private'
+          for name in ['runner.sk','platform','data.dbr','expected','build.log']:
+              (folder/name).unlink(missing_ok=True)
+          PY
+
+  retry:
+    name: capacity-retry
+    needs: build
+    if: >-
+      always() &&
+      (needs.build.result == 'failure' || needs.build.result == 'cancelled') &&
+      github.repository == 'hanzongyi042/UniXNU-sheng' &&
+      !github.event.repository.private &&
+      github.ref == 'refs/heads/ci/sheng-white-g-20270102'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - name: capacity retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          TOKEN = os.environ.get("GH_TOKEN", "")
+          REPO = os.environ.get("GITHUB_REPOSITORY", "")
+          RUN_ID = os.environ.get("GITHUB_RUN_ID", "")
+          RUN_ATTEMPT = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+          HEAD_SHA = os.environ.get("GITHUB_SHA", "")
+          REF = os.environ.get("GITHUB_REF", "")
+          EVENT_NAME = os.environ.get("GITHUB_EVENT_NAME", "")
+          EVENT_PATH = os.environ.get("GITHUB_EVENT_PATH", "")
+
+          ALLOWED_REPO = "hanzongyi042/UniXNU-sheng"
+          BRANCH = "ci/sheng-white-g-20270102"
+          ALLOWED_REF = "refs/heads/" + BRANCH
+          WORKFLOW_FILE = "sheng-g-display.yml"
+          WORKFLOW_PATH = ".github/workflows/sheng-g-display.yml"
+          CAPACITY_MESSAGE = (
+              "The job was not acquired by Runner of type hosted even after multiple attempts"
+          )
+          BACKOFF_SECONDS = {1: 120, 2: 240, 3: 360}
+
+
+          class ApiError(Exception):
+              pass
+
+
+          def api(method, path, body=None):
+              data = None if body is None else json.dumps(body).encode("utf-8")
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "capacity-retry",
+              }
+              if TOKEN:
+                  headers["Authorization"] = "Bearer " + TOKEN
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+              request = urllib.request.Request(API + path, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      return response.status, response.read()
+              except urllib.error.HTTPError as exc:
+                  raise ApiError(f"{method} {path} -> HTTP {exc.code}") from None
+              except Exception as exc:
+                  raise ApiError(f"{method} {path} -> {type(exc).__name__}") from None
+
+
+          def api_json(method, path, body=None):
+              status, raw = api(method, path, body)
+              if status != 200:
+                  raise ApiError(f"{method} {path} -> HTTP {status}")
+              try:
+                  return json.loads(raw.decode("utf-8")) if raw else None
+              except Exception:
+                  raise ApiError(f"{method} {path} -> invalid JSON") from None
+
+
+          def api_list(path, key=None):
+              items = []
+              separator = "&" if "?" in path else "?"
+              for page in range(1, 51):
+                  data = api_json("GET", f"{path}{separator}page={page}")
+                  if isinstance(data, list):
+                      page_items = data
+                  elif key and isinstance(data, dict) and isinstance(data.get(key), list):
+                      page_items = data[key]
+                  else:
+                      raise ApiError(f"GET {path} -> unexpected list payload")
+                  items.extend(page_items)
+                  total = data.get("total_count") if isinstance(data, dict) else None
+                  if isinstance(total, int):
+                      if len(items) >= total:
+                          break
+                  elif len(page_items) < 100:
+                      break
+              return items
+
+
+          def log(message):
+              print(f"[capacity-retry] {message}", flush=True)
+
+
+          def skip(reason):
+              log("no retry: " + reason)
+              return 0
+
+
+          def branch_sha():
+              data = api_json("GET", f"/repos/{REPO}/git/ref/heads/{BRANCH}")
+              if not isinstance(data, dict):
+                  raise ApiError("branch ref response is not an object")
+              target = data.get("object") or {}
+              if data.get("ref") != ALLOWED_REF or target.get("type") != "commit":
+                  raise ApiError("unexpected branch ref response")
+              return str(target.get("sha") or "")
+
+
+          def main():
+              if REPO != ALLOWED_REPO:
+                  return skip(f"repository {REPO!r} is not allowed")
+              if REF != ALLOWED_REF:
+                  return skip(f"ref {REF!r} is not the dedicated branch")
+              if EVENT_NAME not in ("push", "workflow_dispatch"):
+                  return skip(f"event {EVENT_NAME!r} is not push or workflow_dispatch")
+              if not EVENT_PATH or not os.path.isfile(EVENT_PATH):
+                  return skip("event payload file is missing")
+              try:
+                  with open(EVENT_PATH, encoding="utf-8") as handle:
+                      event = json.load(handle)
+              except Exception:
+                  return skip("event payload is not readable JSON")
+              repository = event.get("repository")
+              if not isinstance(repository, dict):
+                  return skip("event payload has no repository")
+              if repository.get("full_name") != ALLOWED_REPO:
+                  return skip(f"event repository {repository.get('full_name')!r} is not allowed")
+              if repository.get("private") is not False:
+                  return skip("repository is not confirmed public")
+              if EVENT_NAME == "workflow_dispatch":
+                  raw_attempt = str((event.get("inputs") or {}).get("queue_attempt", ""))
+              else:
+                  raw_attempt = "1"
+              if raw_attempt not in ("1", "2", "3", "4"):
+                  return skip(f"queue_attempt {raw_attempt!r} is not in 1-4")
+              queue_attempt = int(raw_attempt)
+              if queue_attempt >= 4:
+                  return skip("queue_attempt 4: retry rounds exhausted")
+              if not HEAD_SHA:
+                  return skip("missing head SHA")
+
+              try:
+                  run = api_json("GET", f"/repos/{REPO}/actions/runs/{RUN_ID}/attempts/{RUN_ATTEMPT}")
+              except ApiError as exc:
+                  return skip(f"run lookup failed: {exc}")
+              if not isinstance(run, dict):
+                  return skip("run lookup returned no object")
+              run_repo = (run.get("repository") or {}).get("full_name")
+              if run_repo != ALLOWED_REPO:
+                  return skip(f"run repository {run_repo!r} is not allowed")
+              if run.get("head_branch") != BRANCH:
+                  return skip(f"run head_branch {run.get('head_branch')!r} is not the dedicated branch")
+              if run.get("head_sha") != HEAD_SHA:
+                  return skip("run head_sha does not match this run")
+              run_path = run.get("path")
+              if isinstance(run_path, str) and run_path and run_path != WORKFLOW_PATH:
+                  return skip(f"run workflow path {run_path!r} is not sheng-g-display.yml")
+              if run.get("conclusion") == "cancelled" or run.get("status") == "cancelled":
+                  return skip("run was cancelled")
+              if run.get("status") == "completed" and run.get("conclusion") != "failure":
+                  return skip(f"run conclusion {run.get('conclusion')!r} is not failure")
+
+              try:
+                  jobs = api_list(
+                      f"/repos/{REPO}/actions/runs/{RUN_ID}/attempts/{RUN_ATTEMPT}/jobs?per_page=100",
+                      key="jobs",
+                  )
+              except ApiError as exc:
+                  return skip(f"jobs lookup failed: {exc}")
+              builds = [j for j in jobs if isinstance(j, dict) and j.get("name") == "build"]
+              if len(builds) != 1:
+                  return skip(f"expected one build job, found {len(builds)}")
+              build = builds[0]
+              # A hosted scheduling timeout marks the job cancelled, although the run fails.
+              if build.get("status") != "completed" or build.get("conclusion") not in ("cancelled", "failure"):
+                  return skip("no unsuccessful completed build")
+              labels = build.get("labels") or []
+              if "macos-26" not in labels:
+                  return skip(f"build labels {labels!r} do not include macos-26")
+              if build.get("runner_id") != 0 or build.get("runner_name"):
+                  return skip("build job acquired a runner")
+              if build.get("steps") != []:
+                  return skip("build has steps or its step list is missing")
+              job_id = build.get("id")
+              if not isinstance(job_id, int):
+                  return skip("build job has no numeric id")
+              try:
+                  annotations = api_list(f"/repos/{REPO}/check-runs/{job_id}/annotations?per_page=100")
+              except ApiError as exc:
+                  return skip(f"annotations lookup failed: {exc}")
+              messages = [str(a.get("message", "")) for a in annotations if isinstance(a, dict)]
+              if not any(CAPACITY_MESSAGE in message for message in messages):
+                  return skip("hosted capacity annotation is missing")
+
+              try:
+                  if branch_sha() != HEAD_SHA:
+                      return skip("branch no longer points to the original SHA")
+              except ApiError as exc:
+                  return skip(f"branch lookup failed: {exc}")
+
+              delay = BACKOFF_SECONDS[queue_attempt]
+              next_attempt = queue_attempt + 1
+              log(f"capacity failure confirmed; sleeping {delay}s before queue_attempt={next_attempt}")
+              time.sleep(delay)
+
+              try:
+                  if branch_sha() != HEAD_SHA:
+                      return skip("branch moved during backoff; dispatch skipped")
+              except ApiError as exc:
+                  return skip(f"branch re-check failed: {exc}")
+
+              try:
+                  status, _ = api(
+                      "POST",
+                      f"/repos/{REPO}/actions/workflows/{WORKFLOW_FILE}/dispatches",
+                      {"ref": BRANCH, "inputs": {"queue_attempt": str(next_attempt)}},
+                  )
+              except ApiError as exc:
+                  log(f"dispatch failed: {exc}")
+                  return 1
+              if status not in (200, 201, 204):
+                  log(f"dispatch returned HTTP {status}")
+                  return 1
+              log(f"dispatched {WORKFLOW_FILE} on {BRANCH} with queue_attempt={next_attempt}")
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
