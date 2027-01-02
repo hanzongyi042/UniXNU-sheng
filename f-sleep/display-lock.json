@@ -1,0 +1,9 @@
+{
+  "patch": "b4ce6756ab04e298d8a0ac80d72d6df5146b15db35163a7eccbbd52dcf98dcf8",
+  "final": "16b4c4cb8d5091eeade373f0a2ab322a4a77400576327fb1f31b6cb1b786a679",
+  "board": "705065a909d65379004d781625b29e974870c23b59485740e37b5c8c28c2d930",
+  "board_outputs": {
+    "package/ShengDisplayStandby.cpp": "318ae97187ab78ece78454e33d1514b4f3c92b8a8dfa17754996f4b074be6a0a",
+    "package/ShengDisplayStandby.h": "e7d12b145a081e3b2bf07f0fa268d1c73c9abb2d694ec967c1dbd5988ce28288"
+  }
+}
