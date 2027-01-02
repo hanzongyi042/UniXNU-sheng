@@ -30,6 +30,15 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: checkout NativeMetal
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ad9c3c73d621cbc8bb000a9ad49753fbf02b0c12
+          path: NativeMetal
+          submodules: false
+          persist-credentials: false
+
       - name: pin ArmCpu PR 19
         env:
           ARMCPU_SHA: 2194370f7eec23847ae079b209cede4ebee54a4b
