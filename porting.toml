@@ -10,7 +10,7 @@ summary = "Xiaomi Pad 6S Pro 12.4 uses shared SM8550 support and board-owned sto
 id = "configuration"
 status = "implemented"
 components = []
-paths = ["board.toml", "feeds.toml", "configs/**", ".gitmodules", ".github/**", ".gitignore"]
+paths = ["board.toml", "feeds.toml", "configs/**", ".gitmodules", ".github/**", ".gitignore", "g-display/**"]
 inputs = ["SM8550, the default iPadOS 27.0.1 profile (24A446), the macOS 27.3 override (26C5035r), and pinned arm64e component sources."]
 configuration = ["board.soc_source = sm8550; board.os_profile = ipados-27.0.1-24A446; schema_version = 2.", "The device owns ShengUfs, ShengHidInput, ShengNovatekTouch and ShengPreflight submodules."]
 procedure = ["Read https://unixnu.com/porting/device-repository and https://unixnu.com/porting/records.", "Run ./unixnu defconfig sheng_ipados27_defconfig -D ../UniXNU-sheng from UniXNU.", "Run ./unixnu status --json -D ../UniXNU-sheng and review profiles, components, source pins and patch order.", "For macOS, select sheng_macos_defconfig with --os macos-27 and pass --os macos-27 to each build command."]
@@ -209,6 +209,11 @@ reference = "configs/companion-pins.toml"
 revision = "46b3bcfd634b5dfc3276d9299291d51598a9de23"
 command = "python3 scripts/check-companion-pins.py"
 result = "Updated companion-pins.toml for v1.0.1 to UniXNU e839161d2405ef2fcb4bea26ba72e6203aabc1bf (PR #457, including Adreno740 #48, GopFramebuffer #32, and NativeMetal #140) and NativeMetal 6e484f522ef620d1fa93a58a32f3f27ea054b43e (PR #140), keeping uefi-sheng f8cd5789f33614fabee0901fbb512b050efbaa58; check-companion-pins.py PASS."
+
+[[area.evidence]]
+kind = "source"
+reference = "g-display/g.py"
+result = "The optional G recipe checks pinned sheng and display inputs, keeps the F sleep and brightness guards, stages the panel mode overlay and appends the sheng range TLBI patch. The host recipe does not establish device behavior."
 
 [[area]]
 id = "firmware"
